@@ -1,3 +1,4 @@
 /target
 .plans/
 .lucid/
+api/__pycache__/

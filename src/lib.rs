@@ -1,12 +1,14 @@
-//! structmat — displacement-structured matrices over finite fields: the MDS
-//! constructions FEC actually uses, with the closed-form inverses that
-//! replace elimination on them.
+//! Structured matrices and their closed-form inverses.
 //!
-//! > `structmat` builds structured matrices; it does not solve general
-//! > systems. Field arithmetic comes from `fgf`, dense storage and the PLE
-//! > elimination the closed forms are checked against come from `gfm`, and
-//! > the polynomial ring behind the Vandermonde master/quotient algebra
-//! > comes from `poly-ring`. Nothing here re-implements any of them.
+//! `structmat` builds structured matrices — Cauchy and Vandermonde — and
+//! inverts them in closed form. It does not solve general systems: dense
+//! storage and the PLE elimination the closed forms are checked against come
+//! from `gfm`, field arithmetic from `fgf`, and the polynomial ring behind
+//! the Vandermonde inverse from `poly-ring`. Nothing here re-implements any
+//! of them.
+//!
+//! Every stable item is re-exported at this root; `internals` is the
+//! unstable, feature-gated surface with no compatibility promise.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -15,17 +17,16 @@
 
 extern crate alloc;
 
-mod batch_inv;
 mod cauchy;
-mod cauchy_inv;
 mod error;
 mod vandermonde;
 
 #[cfg(feature = "internals")]
 pub mod internals;
 
-pub use batch_inv::batch_invert;
-pub use cauchy::Cauchy;
-pub use cauchy_inv::{cauchy_inverse_coefficients_into_scratch, cauchy_scratch_len};
-pub use error::StructureError;
+pub use cauchy::{
+    Cauchy, cauchy_inverse_coefficients_into_scratch, cauchy_inverse_into_scratch,
+    cauchy_row_combinations_into_scratch, cauchy_scratch_len,
+};
+pub use error::{CapacityError, CollisionAxis, CollisionError, ScaleAxis, ZeroScaleError};
 pub use vandermonde::Vandermonde;

@@ -14,7 +14,7 @@ use fgf::binary::{AES, Polynomial};
 use fgf::{Elem, FiniteField};
 
 use gfm::dense::Matrix;
-use structmat::Cauchy;
+use structmat::{Cauchy, cauchy_scratch_len};
 
 /// GF(2^8) under the AES polynomial `0x11B`: the wire field.
 type Gf8B = FiniteField<2, 8, Polynomial<AES>>;
@@ -33,7 +33,7 @@ fn coefficients(cauchy: &Cauchy<Gf8B>) -> Vec<u8> {
     for i in 0..cauchy.rows() {
         for j in 0..cauchy.cols() {
             let mut lane = [0u8; 1];
-            Gf8B::encode(&mut lane, cauchy.coeff(i, j));
+            Gf8B::encode(&mut lane, cauchy.coefficient(i, j));
             out.push(lane[0]);
         }
     }
@@ -41,11 +41,14 @@ fn coefficients(cauchy: &Cauchy<Gf8B>) -> Vec<u8> {
 }
 
 /// The wire bytes of `C⁻¹` for a square Cauchy, row-major, as written by
-/// [`Cauchy::inverse_into`].
+/// [`Cauchy::inverse_into_matrix_scratch`].
 fn inverse(cauchy: &Cauchy<Gf8B>) -> Vec<u8> {
     let k = cauchy.rows();
     let mut out = Matrix::<Gf8B>::zeros(k, k).unwrap();
-    cauchy.inverse_into(&mut out);
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; cauchy_scratch_len(k)];
+    cauchy
+        .inverse_into_matrix_scratch(&mut out, &mut scratch)
+        .expect("the wire sets are valid");
     (0..k).flat_map(|r| out.row(r).iter().copied()).collect()
 }
 
@@ -159,7 +162,7 @@ fn materialized_rows_match_the_wire_bytes() {
     // frozen bytes.
     let cauchy = Cauchy::<Gf8B>::indexed(4, 3).unwrap();
     let mut out = Matrix::<Gf8B>::zeros(4, 3).unwrap();
-    cauchy.materialize_into(&mut out);
+    cauchy.materialize_into_matrix(&mut out);
     let packed: Vec<u8> = (0..4).flat_map(|r| out.row(r).iter().copied()).collect();
     assert_eq!(packed, coefficients(&cauchy));
 }

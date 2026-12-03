@@ -1,0 +1,177 @@
+pub mod structmat
+pub enum structmat::CollisionAxis
+pub structmat::CollisionAxis::Col
+pub structmat::CollisionAxis::Point
+pub structmat::CollisionAxis::Row
+impl core::clone::Clone for structmat::CollisionAxis
+pub fn structmat::CollisionAxis::clone(&self) -> Self
+impl core::clone::TrivialClone for structmat::CollisionAxis
+impl core::cmp::Eq for structmat::CollisionAxis
+impl core::cmp::PartialEq for structmat::CollisionAxis
+pub fn structmat::CollisionAxis::eq(&self, &Self) -> bool
+impl core::fmt::Debug for structmat::CollisionAxis
+pub fn structmat::CollisionAxis::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for structmat::CollisionAxis
+pub fn structmat::CollisionAxis::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for structmat::CollisionAxis
+impl core::marker::StructuralPartialEq for structmat::CollisionAxis
+impl core::marker::Freeze for structmat::CollisionAxis
+impl core::marker::Send for structmat::CollisionAxis
+impl core::marker::Sync for structmat::CollisionAxis
+impl core::marker::Unpin for structmat::CollisionAxis
+impl core::marker::UnsafeUnpin for structmat::CollisionAxis
+impl core::panic::unwind_safe::RefUnwindSafe for structmat::CollisionAxis
+impl core::panic::unwind_safe::UnwindSafe for structmat::CollisionAxis
+pub enum structmat::ScaleAxis
+pub structmat::ScaleAxis::Col
+pub structmat::ScaleAxis::Row
+impl core::clone::Clone for structmat::ScaleAxis
+pub fn structmat::ScaleAxis::clone(&self) -> Self
+impl core::clone::TrivialClone for structmat::ScaleAxis
+impl core::cmp::Eq for structmat::ScaleAxis
+impl core::cmp::PartialEq for structmat::ScaleAxis
+pub fn structmat::ScaleAxis::eq(&self, &Self) -> bool
+impl core::fmt::Debug for structmat::ScaleAxis
+pub fn structmat::ScaleAxis::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for structmat::ScaleAxis
+pub fn structmat::ScaleAxis::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for structmat::ScaleAxis
+impl core::marker::StructuralPartialEq for structmat::ScaleAxis
+impl core::marker::Freeze for structmat::ScaleAxis
+impl core::marker::Send for structmat::ScaleAxis
+impl core::marker::Sync for structmat::ScaleAxis
+impl core::marker::Unpin for structmat::ScaleAxis
+impl core::marker::UnsafeUnpin for structmat::ScaleAxis
+impl core::panic::unwind_safe::RefUnwindSafe for structmat::ScaleAxis
+impl core::panic::unwind_safe::UnwindSafe for structmat::ScaleAxis
+pub struct structmat::CapacityError
+pub structmat::CapacityError::order: u128
+pub structmat::CapacityError::requested: usize
+impl core::clone::Clone for structmat::CapacityError
+pub fn structmat::CapacityError::clone(&self) -> Self
+impl core::clone::TrivialClone for structmat::CapacityError
+impl core::cmp::Eq for structmat::CapacityError
+pub fn structmat::CapacityError::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for structmat::CapacityError
+pub fn structmat::CapacityError::eq(&self, &Self) -> bool
+impl core::error::Error for structmat::CapacityError
+impl core::fmt::Debug for structmat::CapacityError
+pub fn structmat::CapacityError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for structmat::CapacityError
+pub fn structmat::CapacityError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for structmat::CapacityError
+impl core::marker::StructuralPartialEq for structmat::CapacityError
+impl core::marker::Freeze for structmat::CapacityError
+impl core::marker::Send for structmat::CapacityError
+impl core::marker::Sync for structmat::CapacityError
+impl core::marker::Unpin for structmat::CapacityError
+impl core::marker::UnsafeUnpin for structmat::CapacityError
+impl core::panic::unwind_safe::RefUnwindSafe for structmat::CapacityError
+impl core::panic::unwind_safe::UnwindSafe for structmat::CapacityError
+pub struct structmat::Cauchy<F: fgf::field::Field>
+impl<F: fgf::field::Field> structmat::Cauchy<F>
+pub fn structmat::Cauchy<F>::coefficient(&self, usize, usize) -> fgf::field::Elem<F>
+pub fn structmat::Cauchy<F>::col_points(&self) -> &[fgf::field::Elem<F>]
+pub fn structmat::Cauchy<F>::col_scales(&self) -> &[fgf::field::Elem<F>]
+pub fn structmat::Cauchy<F>::cols(&self) -> usize
+pub fn structmat::Cauchy<F>::from_points(&[fgf::field::Elem<F>], &[fgf::field::Elem<F>]) -> core::result::Result<Self, structmat::CollisionError>
+pub fn structmat::Cauchy<F>::geometric(usize, usize, fgf::field::Elem<F>) -> core::result::Result<Self, structmat::CollisionError>
+pub fn structmat::Cauchy<F>::indexed(usize, usize) -> core::result::Result<Self, structmat::CapacityError>
+pub fn structmat::Cauchy<F>::inverse_into_scratch(&self, &mut [fgf::field::Elem<F>], &mut [fgf::field::Elem<F>]) -> core::result::Result<(), structmat::CollisionError>
+pub fn structmat::Cauchy<F>::materialize_into(&self, &mut [fgf::field::Elem<F>])
+pub fn structmat::Cauchy<F>::row_points(&self) -> &[fgf::field::Elem<F>]
+pub fn structmat::Cauchy<F>::row_scales(&self) -> &[fgf::field::Elem<F>]
+pub fn structmat::Cauchy<F>::rows(&self) -> usize
+pub fn structmat::Cauchy<F>::with_scales(self, &[fgf::field::Elem<F>], &[fgf::field::Elem<F>]) -> core::result::Result<Self, structmat::ZeroScaleError>
+impl<F: fgf::field::FieldBuffer> structmat::Cauchy<F>
+pub fn structmat::Cauchy<F>::inverse_into_matrix_scratch(&self, &mut gfm::dense::matrix::Matrix<F>, &mut [fgf::field::Elem<F>]) -> core::result::Result<(), structmat::CollisionError>
+pub fn structmat::Cauchy<F>::materialize_into_matrix(&self, &mut gfm::dense::matrix::Matrix<F>)
+impl<F: fgf::field::Field> core::clone::Clone for structmat::Cauchy<F>
+pub fn structmat::Cauchy<F>::clone(&self) -> Self
+impl<F: fgf::field::Field> core::fmt::Debug for structmat::Cauchy<F>
+pub fn structmat::Cauchy<F>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<F> core::marker::Freeze for structmat::Cauchy<F> where alloc::vec::Vec<fgf::field::Elem<F>>: core::marker::Freeze + core::marker::Freeze + core::marker::Freeze + core::marker::Freeze, core::marker::PhantomData<F>: core::marker::Freeze
+impl<F> core::marker::Send for structmat::Cauchy<F> where alloc::vec::Vec<fgf::field::Elem<F>>: core::marker::Send + core::marker::Send + core::marker::Send + core::marker::Send, core::marker::PhantomData<F>: core::marker::Send
+impl<F> core::marker::Sync for structmat::Cauchy<F> where alloc::vec::Vec<fgf::field::Elem<F>>: core::marker::Sync + core::marker::Sync + core::marker::Sync + core::marker::Sync, core::marker::PhantomData<F>: core::marker::Sync
+impl<F> core::marker::Unpin for structmat::Cauchy<F> where alloc::vec::Vec<fgf::field::Elem<F>>: core::marker::Unpin + core::marker::Unpin + core::marker::Unpin + core::marker::Unpin, core::marker::PhantomData<F>: core::marker::Unpin
+impl<F> core::marker::UnsafeUnpin for structmat::Cauchy<F> where alloc::vec::Vec<fgf::field::Elem<F>>: core::marker::UnsafeUnpin + core::marker::UnsafeUnpin + core::marker::UnsafeUnpin + core::marker::UnsafeUnpin, core::marker::PhantomData<F>: core::marker::UnsafeUnpin
+impl<F> core::panic::unwind_safe::RefUnwindSafe for structmat::Cauchy<F> where alloc::vec::Vec<fgf::field::Elem<F>>: core::panic::unwind_safe::RefUnwindSafe + core::panic::unwind_safe::RefUnwindSafe + core::panic::unwind_safe::RefUnwindSafe + core::panic::unwind_safe::RefUnwindSafe, core::marker::PhantomData<F>: core::panic::unwind_safe::RefUnwindSafe
+impl<F> core::panic::unwind_safe::UnwindSafe for structmat::Cauchy<F> where alloc::vec::Vec<fgf::field::Elem<F>>: core::panic::unwind_safe::UnwindSafe + core::panic::unwind_safe::UnwindSafe + core::panic::unwind_safe::UnwindSafe + core::panic::unwind_safe::UnwindSafe, core::marker::PhantomData<F>: core::panic::unwind_safe::UnwindSafe
+pub struct structmat::CollisionError
+pub structmat::CollisionError::first_axis: structmat::CollisionAxis
+pub structmat::CollisionError::first_index: usize
+pub structmat::CollisionError::second_axis: structmat::CollisionAxis
+pub structmat::CollisionError::second_index: usize
+impl core::clone::Clone for structmat::CollisionError
+pub fn structmat::CollisionError::clone(&self) -> Self
+impl core::clone::TrivialClone for structmat::CollisionError
+impl core::cmp::Eq for structmat::CollisionError
+pub fn structmat::CollisionError::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for structmat::CollisionError
+pub fn structmat::CollisionError::eq(&self, &Self) -> bool
+impl core::error::Error for structmat::CollisionError
+impl core::fmt::Debug for structmat::CollisionError
+pub fn structmat::CollisionError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for structmat::CollisionError
+pub fn structmat::CollisionError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for structmat::CollisionError
+impl core::marker::StructuralPartialEq for structmat::CollisionError
+impl core::marker::Freeze for structmat::CollisionError
+impl core::marker::Send for structmat::CollisionError
+impl core::marker::Sync for structmat::CollisionError
+impl core::marker::Unpin for structmat::CollisionError
+impl core::marker::UnsafeUnpin for structmat::CollisionError
+impl core::panic::unwind_safe::RefUnwindSafe for structmat::CollisionError
+impl core::panic::unwind_safe::UnwindSafe for structmat::CollisionError
+pub struct structmat::Vandermonde<F: fgf::field::Field>
+impl<F: fgf::field::Field> structmat::Vandermonde<F>
+pub fn structmat::Vandermonde<F>::coefficient(&self, usize, usize) -> fgf::field::Elem<F>
+pub fn structmat::Vandermonde<F>::cols(&self) -> usize
+pub fn structmat::Vandermonde<F>::from_points(&[fgf::field::Elem<F>]) -> core::result::Result<Self, structmat::CollisionError>
+pub fn structmat::Vandermonde<F>::materialize_into(&self, &mut [fgf::field::Elem<F>])
+pub fn structmat::Vandermonde<F>::points(&self) -> &[fgf::field::Elem<F>]
+pub fn structmat::Vandermonde<F>::rows(&self) -> usize
+impl<F: fgf::field::FieldBuffer> structmat::Vandermonde<F>
+pub fn structmat::Vandermonde<F>::inverse_into(&self, &mut [fgf::field::Elem<F>])
+pub fn structmat::Vandermonde<F>::inverse_into_matrix(&self, &mut gfm::dense::matrix::Matrix<F>)
+pub fn structmat::Vandermonde<F>::materialize_into_matrix(&self, &mut gfm::dense::matrix::Matrix<F>)
+impl<F: fgf::field::Field> core::clone::Clone for structmat::Vandermonde<F>
+pub fn structmat::Vandermonde<F>::clone(&self) -> Self
+impl<F: fgf::field::Field> core::fmt::Debug for structmat::Vandermonde<F>
+pub fn structmat::Vandermonde<F>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<F> core::marker::Freeze for structmat::Vandermonde<F> where alloc::vec::Vec<fgf::field::Elem<F>>: core::marker::Freeze, core::marker::PhantomData<F>: core::marker::Freeze
+impl<F> core::marker::Send for structmat::Vandermonde<F> where alloc::vec::Vec<fgf::field::Elem<F>>: core::marker::Send, core::marker::PhantomData<F>: core::marker::Send
+impl<F> core::marker::Sync for structmat::Vandermonde<F> where alloc::vec::Vec<fgf::field::Elem<F>>: core::marker::Sync, core::marker::PhantomData<F>: core::marker::Sync
+impl<F> core::marker::Unpin for structmat::Vandermonde<F> where alloc::vec::Vec<fgf::field::Elem<F>>: core::marker::Unpin, core::marker::PhantomData<F>: core::marker::Unpin
+impl<F> core::marker::UnsafeUnpin for structmat::Vandermonde<F> where alloc::vec::Vec<fgf::field::Elem<F>>: core::marker::UnsafeUnpin, core::marker::PhantomData<F>: core::marker::UnsafeUnpin
+impl<F> core::panic::unwind_safe::RefUnwindSafe for structmat::Vandermonde<F> where alloc::vec::Vec<fgf::field::Elem<F>>: core::panic::unwind_safe::RefUnwindSafe, core::marker::PhantomData<F>: core::panic::unwind_safe::RefUnwindSafe
+impl<F> core::panic::unwind_safe::UnwindSafe for structmat::Vandermonde<F> where alloc::vec::Vec<fgf::field::Elem<F>>: core::panic::unwind_safe::UnwindSafe, core::marker::PhantomData<F>: core::panic::unwind_safe::UnwindSafe
+pub struct structmat::ZeroScaleError
+pub structmat::ZeroScaleError::axis: structmat::ScaleAxis
+pub structmat::ZeroScaleError::index: usize
+impl core::clone::Clone for structmat::ZeroScaleError
+pub fn structmat::ZeroScaleError::clone(&self) -> Self
+impl core::clone::TrivialClone for structmat::ZeroScaleError
+impl core::cmp::Eq for structmat::ZeroScaleError
+pub fn structmat::ZeroScaleError::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for structmat::ZeroScaleError
+pub fn structmat::ZeroScaleError::eq(&self, &Self) -> bool
+impl core::error::Error for structmat::ZeroScaleError
+impl core::fmt::Debug for structmat::ZeroScaleError
+pub fn structmat::ZeroScaleError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for structmat::ZeroScaleError
+pub fn structmat::ZeroScaleError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for structmat::ZeroScaleError
+impl core::marker::StructuralPartialEq for structmat::ZeroScaleError
+impl core::marker::Freeze for structmat::ZeroScaleError
+impl core::marker::Send for structmat::ZeroScaleError
+impl core::marker::Sync for structmat::ZeroScaleError
+impl core::marker::Unpin for structmat::ZeroScaleError
+impl core::marker::UnsafeUnpin for structmat::ZeroScaleError
+impl core::panic::unwind_safe::RefUnwindSafe for structmat::ZeroScaleError
+impl core::panic::unwind_safe::UnwindSafe for structmat::ZeroScaleError
+pub fn structmat::cauchy_inverse_coefficients_into_scratch<F: fgf::field::Field>(&mut [fgf::field::Elem<F>], &mut [fgf::field::Elem<F>], &[fgf::field::Elem<F>], &[fgf::field::Elem<F>], &[fgf::field::Elem<F>], &mut [fgf::field::Elem<F>]) -> core::result::Result<(), structmat::CollisionError>
+pub fn structmat::cauchy_inverse_into_scratch<F: fgf::field::Field>(&mut [fgf::field::Elem<F>], &[fgf::field::Elem<F>], &[fgf::field::Elem<F>], &mut [fgf::field::Elem<F>]) -> core::result::Result<(), structmat::CollisionError>
+pub fn structmat::cauchy_row_combinations_into_scratch<F: fgf::field::Field>(&mut [fgf::field::Elem<F>], &mut [fgf::field::Elem<F>], &[fgf::field::Elem<F>], &[fgf::field::Elem<F>], &[fgf::field::Elem<F>], &mut [fgf::field::Elem<F>]) -> core::result::Result<(), structmat::CollisionError>
+pub const fn structmat::cauchy_scratch_len(usize) -> usize
+# external re-exports

@@ -2,5 +2,5 @@
 //! experimentation. Not a compatibility promise: anything re-exported here
 //! may change or disappear in any release. The stable surface is the crate
 //! root.
-
-pub use crate::cauchy_inv::cauchy_inverse_into_scratch;
+//!
+//! Empty: every item of the surface is at the crate root.

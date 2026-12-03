@@ -11,29 +11,28 @@ All notable changes to this project are documented here. The format follows
   `Cauchy::geometric`, and `Cauchy::from_points` over GF(2^8) (`0x11B`,
   generator `0x03`): the coefficient and inverse bytes a peer regenerates
   from its index sets, pinned in `tests/interop.rs`.
-- Scaled (generalized) Cauchy matrices: `Cauchy::from_points_scaled` attaches
+- Scaled (generalized) Cauchy matrices: `Cauchy::with_scales` attaches
   nonzero row and column multipliers to the construction,
   `C[i][j] = r_i · s_j / (x_i − y_j)` — the form systematic generalized
   Reed–Solomon generators need. `row_scales` and `col_scales` expose the
-  multipliers, `coeff`, `materialize_into`, `inverse_into`, and `is_mds`
-  honor them, and the unscaled constructors keep every multiplier at one.
-  Construction rejects mismatched multiplier lengths and zero multipliers
-  through the new `StructureError::LengthMismatch`, `ZeroRowScale`, and
-  `ZeroColumnScale` variants.
+  multipliers, `coefficient` and the materialize/inverse forms honor them,
+  and the unscaled constructors keep every multiplier at one. A zero
+  multiplier is rejected through `ZeroScaleError`; a mismatched multiplier
+  length is a shape precondition and panics.
 - Initial surface, extracted from `gfm`'s structured-matrix module: `Cauchy<F>`
   with the contiguous (`indexed`),
   geometric-progression (`geometric`), and arbitrary (`from_points`)
-  index-set policies, an `is_mds` exhaustive-minor check, and a closed-form
-  `O(k²)` inverse. `Vandermonde<F>` with `O(n²)` Lagrange inversion and a
+  index-set policies, and a closed-form `O(k²)` inverse.
+  `Vandermonde<F>` with `O(n²)` Lagrange inversion and a
   `# Warning` that its
   submatrices need not be nonsingular (a concrete singular submatrix is
-  exhibited in the tests). A single generic `batch_invert` (Montgomery's
-  trick) that agrees with elementwise `inv()` on every field, zero included.
-  The raw-slice core and its `cauchy_scratch_len` bound, with `internals`
-  exposing the inverse-only form.
-- Construction failures report through `StructureError` (`Capacity`,
-  `Collision`), the variants `gfm`'s `GeometryError` carried for structured
-  matrices.
+  exhibited in the tests, over a binary and an odd characteristic). The
+  slice-level cores with their `cauchy_scratch_len` bound: the inverse, its
+  fused extra-column products, and the fused extra-row combinations.
+- Construction failures report through condition-specific error types —
+  `CapacityError`, `CollisionError`, `ZeroScaleError` — each implementing
+  `core::error::Error` unconditionally, with positional axis-and-index
+  details instead of encoded point values.
 
 ### Fixed
 - Cauchy and Vandermonde results over fields of odd characteristic. The
@@ -42,8 +41,33 @@ All notable changes to this project are documented here. The format follows
   characteristic two. The closed-form inverse, the fused extra-column
   products, the coefficients, and the Vandermonde master/quotient algebra now
   use the field-agnostic definitions; binary-field output is unchanged.
+- `Cauchy::{inverse_into_scratch, inverse_into_matrix_scratch}` apply the
+  row and column multipliers, dividing `G⁻¹[j][i]` by `s_j · r_i`; a scaled
+  matrix no longer inverts as its unscaled core.
+- `Cauchy::inverse_into_matrix_scratch` writes the matrix directly and needs
+  `cauchy_scratch_len(k)` scratch elements, the same bound as
+  `inverse_into_scratch`, without the former extra `k * k`.
+- `Cauchy::geometric` panics on a zero generator, which has no
+  multiplicative order, instead of reporting it as a collision, and detects
+  orbit wraparound before attempting an allocation. `Cauchy::indexed` sums
+  `k + m` without overflow.
+- `Vandermonde::from_points` reports a repeated evaluation point on
+  `CollisionAxis::Point`.
 
 ### Changed
+- **Breaking:** the public surface is normalized for 1.0. Descriptors and
+  slice operations bound on `fgf::Field`, with `gfm::dense::Matrix` interop
+  on `impl<F: FieldBuffer>` (`materialize_into_matrix`,
+  `inverse_into_matrix_scratch`, and the Vandermonde counterparts). Queries
+  rename to `row_points`/`col_points` and `coefficient`;
+  `Cauchy::from_points_scaled` splits into `from_points` plus
+  `with_scales`; collision validation reports through `CollisionError` and
+  capacity through `CapacityError` in place of `StructureError`; the fused
+  slice cores return `Result<(), CollisionError>` and write nothing on an
+  error path; and `Cauchy::is_mds` leaves the public API.
+  To migrate, rename `coeff` to `coefficient`, the index-set queries to
+  `row_points`/`col_points`, build scaled matrices through
+  `from_points(...)?.with_scales(...)`, and match the new error types.
 - **Breaking:** the dependency pins move to `fgf =4.2.1`, `gfm =2.1.1`, and
   `poly-ring =2.1.0`, so one `fgf` resolves in every graph. `fgf` types are
   part of this crate's public API, so the dependency's major change is
@@ -60,15 +84,15 @@ All notable changes to this project are documented here. The format follows
   col, extra, scratch)`, and the `internals` core `cauchy_inverse_into` is
   now `cauchy_inverse_into_scratch` with the same destination-first order.
   To migrate, move the destination arguments to the front and append
-  `_scratch`. `cauchy_scratch_len` and `batch_invert` are unchanged.
+  `_scratch`. `cauchy_scratch_len` is unchanged.
 - **Breaking:** the `simd` feature is removed. The crate owns no kernels and
   no dispatch surface; `std` alone forwards `std` to the dependencies. To
   migrate, drop `simd` from feature lists; vector kernels remain available
   through `fgf` and `gfm` in the crates that own them.
 - **Breaking:** the minimum supported Rust version is now 1.93, matching the
   dependency floor.
-- **Breaking, relative to `gfm`:** `Cauchy`, `Vandermonde`, `batch_invert`,
-  and `cauchy_scratch_len` moved here
+- **Breaking, relative to `gfm`:** `Cauchy`, `Vandermonde`, and
+  `cauchy_scratch_len` moved here
   from `gfm` and are no longer re-exported there. To migrate, add a
   `structmat` dependency and change the import root from `gfm` to
   `structmat`; `gfm` keeps `Matrix`, `Ple`, and the dense/bit-packed/hybrid

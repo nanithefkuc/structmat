@@ -57,9 +57,23 @@ documented once in the umbrella's root `AGENTS.md`.
   appears in no normal build graph — `--no-default-features`, default, and
   `--all-features` — while `just deps` checks the direct runtime dependency
   set against the ground-rule-3 allowlist.
+- **`just api`** regenerates the stable API inventory (`api/inventory`,
+  `api/metadata.txt`) from the portable, default, and all-stable-feature
+  configurations with the pinned nightly and `cargo-public-api`, then fails on
+  any difference from the committed copy and on any stable item with more
+  than one export path; CI runs it as a gate. **`just api-update`** rewrites
+  the committed inventory and runs only inside an explicitly authorized API
+  change, followed by a review of `git diff -- api/`. The inventory is never
+  regenerated to turn a red check green.
 - `justfile` is a byte-identical vendored copy — editing it here fails the
   umbrella's `just drift` check. Crate-specific values and recipes go in
   `crate.just`.
+- The `cauchy` subtree follows that layout rule: `src/cauchy.rs` holds the
+  module doc, `mod descriptor; mod inverse;`, and the re-exports; `Cauchy<F>`
+  and its inherent methods live in `src/cauchy/descriptor.rs`, and the
+  slice-level closed-form cores in `src/cauchy/inverse.rs`. `Clone` on
+  `Cauchy` and `Vandermonde` is a manual `impl<F: Field>`: a derive would
+  add `F: Clone` to the inventory's bounds.
 
 ## Working here
 
@@ -76,11 +90,11 @@ documented once in the umbrella's root `AGENTS.md`.
   doc, submodule declarations, re-exports, and the subtree's shared surface
   only — concrete implementations are submodules. Public items are re-exported
   at the crate root.
-- Errors are hand-rolled in `src/error.rs`: small enums per failure domain,
-  struct variants carrying the offending value and the limit, manual
-  `Display`. The transitional `StructureError` implements
-  `std::error::Error` under `std`; the contract the surface is moving to is
-  per-domain error types implementing `core::error::Error`. Every fallible
+- Errors are condition-specific in `src/error.rs`: one small type per failure
+  condition (`CapacityError`, `CollisionError`, `ZeroScaleError`), each
+  deriving `Debug, Clone, Copy, PartialEq, Eq`, with a manual `Display` and an
+  unconditional `core::error::Error`. Collision and scale errors carry
+  positional axis-and-index pairs, not encoded point values. Every fallible
   public function documents `# Errors`. The classification table below
   assigns each condition its class.
 - Generic code bounds on `fgf::FieldBuffer` and names elements as
@@ -143,33 +157,32 @@ moving a row is an API change.
 - **E2 — type-dependent runtime construction checks.** None.
 - **E3 — consuming-operation preconditions.** These panic, naming the
   operation and the offending operand, before any output is written:
-  - coefficient index queries: `Cauchy::coeff` and `Vandermonde::coeff`;
-  - output shapes: `Cauchy::{materialize_into, inverse_into}` and
-    `Vandermonde::{materialize_into, inverse_into}`;
-  - slice lengths and scratch size: `cauchy_inverse_coefficients_into_scratch`
-    and the `internals` inverse-only form, which reject a `col` set shorter
-    or longer than `row`, an `inverse` or `extra_coefficients` slice of the
-    wrong length, and a `scratch` shorter than `cauchy_scratch_len(k)`.
+  - coefficient index queries: `Cauchy::coefficient` and
+    `Vandermonde::coefficient`;
+  - output shapes and lengths: `Cauchy::{materialize_into,
+    materialize_into_matrix, inverse_into_scratch,
+    inverse_into_matrix_scratch}` and `Vandermonde::{materialize_into,
+    materialize_into_matrix, inverse_into, inverse_into_matrix}`;
+  - slice lengths and scratch size: `cauchy_inverse_into_scratch`,
+    `cauchy_inverse_coefficients_into_scratch`,
+    `cauchy_row_combinations_into_scratch`, `Cauchy::inverse_into_scratch`,
+    and `Cauchy::inverse_into_matrix_scratch`, which reject a `col` set
+    shorter or longer than `row`, an `inverse` slice not `k * k` long, a
+    fused destination not `extra.len() * k` long, and a `scratch` shorter
+    than `cauchy_scratch_len(k)`;
+  - multiplier length: `Cauchy::with_scales`;
+  - generator value: `Cauchy::geometric` with a zero generator, which has no
+    multiplicative order.
+
 - **E4 — recoverable, data-dependent construction outcomes.** These return
-  `Result`, and each error type implements `core::error::Error` (the
-  transitional `StructureError` implements `std::error::Error` under `std`
-  until the per-domain types carry the trait):
+  `Result`, and each error type implements `core::error::Error`
+  unconditionally:
   - `CapacityError` when a construction needs more distinct points than the
-    field holds;
+    field holds (`Cauchy::indexed`);
   - `CollisionError` when two construction points coincide, carrying the
-    position of the repeat;
+    axis and index of both repeat positions;
   - `ZeroScaleError` when a Cauchy row or column multiplier is zero,
-    carrying the offending index.
-
-  A multiplier slice whose length differs from its point set is a shape
-  precondition of `Cauchy::from_points_scaled`, classified E3 above.
-
-The error types above are the contract the crate's surface is being moved
-to. They are carried by `StructureError` in the meantime: `Capacity`,
-`Collision`, `ZeroRowScale`, and `ZeroColumnScale` are the four outcomes, and
-`LengthMismatch` is a `Result` variant rather than the E3 panic this table
-assigns it. `StructureError` implements `core::fmt::Display` and, under
-`std`, `std::error::Error`.
+    carrying the axis and the offending index.
 - **Allocator.** Allocation failure is not classified: `Vec` growth aborts
   or panics, so every allocating constructor can panic for lack of memory
   even when its operands satisfy the table.
