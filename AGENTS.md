@@ -145,8 +145,9 @@ the umbrella's residue classes.
   cross` the foreign-target type-check. Run `just doctor` before assuming a
   tool is present.
 - Benchmarks go through `criterion`; baselines are deliberately not committed.
-  Measurement hygiene: interleave base/new, take the maximum of at least three
-  runs, keep an unchanged 1.00x control.
+- Measurement hygiene: interleave base/new, keep an unchanged 1.00x control,
+  pin `FEC_GOLDEN_CORE`, and let Criterion's median per key decide; records
+  follow the umbrella's `BENCHMARKS.md` rules.
 - Commit subjects are at most ~10 words, shaped `structmat: short verb
   phrase`. What changed and why lives in the pull request and `CHANGELOG.md`.
 

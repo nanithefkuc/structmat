@@ -1,104 +1,102 @@
 # Benchmarks
 
-Numbers that justify dispatch and layout decisions live here, and only here.
-Doc comments state the decision and the mechanism, then point at this file.
+Public API benchmark record. Doc comments state the decision and the
+mechanism, then point at this file.
 
-Measurement hygiene, inherited from `fgf`: interleave base/new, take the
-maximum of at least three runs per key, keep an unchanged 1.00x control, and
-treat 16–128 byte rows as noise. Benchmarks are not CI correctness checks.
+Benchmark hygiene: interleave base and new in one session and keep an
+unchanged 1.00x control. Benchmarks are not CI correctness checks.
 
-## Cauchy inverse: closed form vs `Ple`
+## Cauchy square inverse
 
-`benches/cauchy_inverse.rs`, Intel Core Ultra 7 258V, rustc 1.93, `cargo bench
---bench cauchy_inverse`. Both paths produce a full `k × k` GF(2^8) inverse from
-scratch: `closed_form` is [`Cauchy::inverse_into`] (rational-Lagrange, `O(k²)`
-scalar field ops), `ple` is `gfm`'s `Ple::decompose` + `inverse_into` (`O(k³)`,
-but the row updates run `fgf`'s SIMD byte kernels).
+Time per call of the `cauchy_inverse` group: the closed form writing a row-major element slice (`closed_form`, `Cauchy::inverse_into_scratch`), the closed form writing a `gfm` matrix (`closed_form_matrix`, `Cauchy::inverse_into_matrix_scratch`), and `gfm`'s `Ple` elimination, each producing a full `k × k` inverse of `Cauchy::indexed(k, k)`.
 
-| k | closed form (µs) | `Ple` (µs) | closed / `Ple` |
-| ---: | ---: | ---: | ---: |
-| 16 | 4.89 | 4.30 | 1.14 |
-| 32 | 21.19 | 16.98 | 1.25 |
-| 48 | 49.21 | 38.35 | 1.28 |
-| 64 | 88.22 | 70.00 | 1.26 |
+| Field | Geometry | Alder Lake `closed_form` (µs) | Alder Lake `closed_form_matrix` (µs) | Alder Lake `Ple` (µs) | Willow Cove `closed_form` (µs) | Willow Cove `closed_form_matrix` (µs) | Willow Cove `Ple` (µs) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GF(2^8) | k = 4 | 0.194 | 0.196 | 0.216 | 0.292 | 0.292 | 0.369 |
+| GF(2^8) | k = 8 | 0.785 | 0.797 | 0.919 | 1.194 | 1.203 | 1.529 |
+| GF(2^8) | k = 16 | 3.474 | 3.543 | 4.652 | 5.656 | 5.717 | 7.524 |
+| GF(2^8) | k = 32 | 16.481 | 16.789 | 27.618 | 24.665 | 24.962 | 41.375 |
+| GF(2^8) | k = 64 | 71.466 | 72.755 | 192.890 | 102.800 | 103.890 | 290.420 |
+| Mersenne31 | k = 4 | 2.171 | 2.796 | 1.950 | 3.331 | 4.156 | 2.814 |
+| Mersenne31 | k = 8 | 4.378 | 5.840 | 5.046 | 6.996 | 8.882 | 7.297 |
+| Mersenne31 | k = 16 | 10.307 | 13.434 | 18.138 | 17.107 | 21.037 | 25.981 |
+| Mersenne31 | k = 32 | 28.535 | 34.929 | 96.562 | 48.625 | 56.297 | 134.080 |
+| Mersenne31 | k = 64 | 90.714 | 103.750 | 659.320 | 156.230 | 170.180 | 887.440 |
+| Goldilocks | k = 4 | 4.437 | 5.741 | 3.787 | 6.342 | 8.048 | 5.438 |
+| Goldilocks | k = 8 | 8.543 | 11.583 | 8.779 | 12.304 | 16.270 | 12.943 |
+| Goldilocks | k = 16 | 18.459 | 24.954 | 25.434 | 26.953 | 35.385 | 39.827 |
+| Goldilocks | k = 32 | 46.174 | 59.523 | 214.720 | 67.106 | 84.294 | 302.070 |
+| Goldilocks | k = 64 | 132.060 | 158.770 | 1623.100 | 189.650 | 223.600 | 2261.100 |
 
-**The closed form is not yet faster than `Ple` at `k ≤ 64` on a SIMD host.**
-The asymptotics are not in question — the closed form is `Θ(k²)` field
-operations against elimination's `Θ(k³)` — but `Ple`'s inner loop is 16–64
-bytes of GF(2^8) per SIMD instruction, while the closed form's per-entry
-products and inversions are scalar. Below the crossover, `k³` SIMD lanes beat
-`k²` scalar ops. Switching the inverse core from Montgomery batch inversion to
-elementwise table `inv()` cut the closed form from ~1.9x slower to ~1.25x, but
-did not cross over.
+## Fused erasure recovery
 
-Two things move this: (1) vectorizing the closed form's product and fill
-loops through `fgf::ops` (the small-matrix kernel tuning that `gfm`'s
-`SmallMatrix` and the Newton–John tables target), and (2) the closed form's
-real production role — fusing coefficient generation with payload application
-so the `O(k²)` is amortized across the whole decode rather than spent
-materializing a bare inverse. Recorded here rather than asserted as a passing
-crossover, per the measure-don't-reason rule.
+Time per call of the `cauchy_fused_erasure` group: one `cauchy_row_combinations_into_scratch` call at geometry `(k, r)`.
 
-- Host: Intel Core Ultra 7 258V, rustc 1.93, default backend resolution.
-- The `Ple` column is the in-domain baseline: general GF(2^m) matrix libraries
-  invert structured matrices by elimination, which is that column.
-- No direct competitor found: no surveyed non-copyleft library ships a
-  closed-form Cauchy or Vandermonde inversion over GF(2^m); the elimination
-  baselines the umbrella measures for general GF(2^m) linear algebra are
-  recorded in `gfm`'s `BENCHMARKS.md`.
+| Field | Geometry | Alder Lake `cauchy_row_combinations_into_scratch` (µs) | Willow Cove `cauchy_row_combinations_into_scratch` (µs) |
+| --- | --- | ---: | ---: |
+| GF(2^8) | (16, 4) | 1.005 | 1.512 |
+| GF(2^8) | (32, 8) | 4.688 | 6.398 |
+| GF(2^8) | (64, 8) | 9.661 | 13.161 |
+| GF(2^8) | (64, 16) | 19.174 | 26.367 |
+| Mersenne31 | (16, 4) | 1.545 | 2.748 |
+| Mersenne31 | (32, 8) | 4.166 | 7.759 |
+| Mersenne31 | (64, 8) | 7.503 | 14.289 |
+| Mersenne31 | (64, 16) | 14.824 | 27.382 |
+| Goldilocks | (16, 4) | 2.252 | 3.370 |
+| Goldilocks | (32, 8) | 5.285 | 7.929 |
+| Goldilocks | (64, 8) | 9.080 | 13.731 |
+| Goldilocks | (64, 16) | 17.861 | 27.425 |
 
-## Inversion strategy by field order
+## Vandermonde square inverse
 
-The closed-form cores pick between the elementwise strategy — one
-[`FieldElem::inv`] per entry and per extra point — and the Montgomery
-batch-inversion strategy, which inverts a whole product list through one
-inversion and peels the rest off a running suffix. The table below is the
-interleaved elementwise/batched comparison the threshold was set from; the
-cores select the elementwise strategy at or below 256 elements and the batched
-strategy above it, so both columns below exercise the production paths of the
-fields they name.
+Time per call of the `vandermonde_inverse` group: the Lagrange closed form writing a row-major element slice (`closed_form`, `Vandermonde::inverse_into`), the closed form writing a `gfm` matrix (`closed_form_matrix`, `Vandermonde::inverse_into_matrix`), and `gfm`'s `Ple` elimination, each producing a full `n × n` inverse.
 
-`benches/cauchy_inverse.rs`, Intel Core Ultra 7 258V, rustc 1.99.1, `cargo
-bench --bench cauchy_inverse`. Median wall time per call.
+| Field | Geometry | Alder Lake `closed_form` (µs) | Alder Lake `closed_form_matrix` (µs) | Alder Lake `Ple` (µs) | Willow Cove `closed_form` (µs) | Willow Cove `closed_form_matrix` (µs) | Willow Cove `Ple` (µs) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GF(2^8) | n = 4 | 0.208 | 0.217 | 0.190 | 0.339 | 0.349 | 0.317 |
+| GF(2^8) | n = 8 | 0.856 | 0.874 | 0.780 | 1.115 | 1.135 | 1.305 |
+| GF(2^8) | n = 16 | 3.095 | 2.998 | 3.961 | 4.060 | 4.209 | 6.259 |
+| GF(2^8) | n = 32 | 11.857 | 12.232 | 24.246 | 16.506 | 16.965 | 36.191 |
+| Mersenne31 | n = 4 | 2.073 | 2.099 | 1.511 | 2.926 | 2.987 | 2.203 |
+| Mersenne31 | n = 8 | 5.015 | 5.048 | 4.509 | 6.975 | 7.093 | 6.554 |
+| Mersenne31 | n = 16 | 13.227 | 13.339 | 17.209 | 18.494 | 18.808 | 24.740 |
+| Mersenne31 | n = 32 | 40.064 | 40.334 | 94.373 | 55.759 | 56.767 | 131.000 |
+| Goldilocks | n = 4 | 3.833 | 3.854 | 2.878 | 5.528 | 5.538 | 4.139 |
+| Goldilocks | n = 8 | 8.233 | 8.255 | 7.758 | 11.865 | 11.880 | 11.432 |
+| Goldilocks | n = 16 | 18.744 | 18.821 | 24.210 | 27.377 | 27.457 | 37.863 |
+| Goldilocks | n = 32 | 49.037 | 49.296 | 169.370 | 72.515 | 72.888 | 252.430 |
 
-| Field | Form | Geometry | elementwise (µs) | batched (µs) |
-| --- | --- | --- | ---: | ---: |
-| GF(2^8) | full inverse | k = 4 | 0.296 | 0.348 |
-| GF(2^8) | full inverse | k = 8 | 1.122 | 1.496 |
-| GF(2^8) | full inverse | k = 16 | 4.365 | 6.045 |
-| GF(2^8) | full inverse | k = 32 | 17.180 | 24.113 |
-| GF(2^8) | full inverse | k = 64 | 68.570 | 96.357 |
-| GF(2^8) | fused erasure | 16+4 | 0.871 | 1.242 |
-| GF(2^8) | fused erasure | 32+8 | 3.988 | 5.595 |
-| GF(2^8) | fused erasure | 64+8 | 8.324 | 11.057 |
-| GF(2^8) | fused erasure | 64+16 | 16.754 | 22.459 |
-| Mersenne31 | full inverse | k = 4 | 5.441 | 0.595 |
-| Mersenne31 | full inverse | k = 8 | 16.496 | 1.291 |
-| Mersenne31 | full inverse | k = 16 | 55.398 | 4.069 |
-| Mersenne31 | full inverse | k = 32 | 201.41 | 15.418 |
-| Mersenne31 | full inverse | k = 64 | 759.95 | 61.891 |
-| Mersenne31 | fused erasure | 16+4 | 6.636 | 1.397 |
-| Mersenne31 | fused erasure | 32+8 | 19.856 | 3.847 |
-| Mersenne31 | fused erasure | 64+8 | 27.871 | 7.053 |
-| Mersenne31 | fused erasure | 64+16 | 66.223 | 13.893 |
-| Goldilocks | full inverse | k = 4 | 12.962 | 1.138 |
-| Goldilocks | full inverse | k = 8 | 39.108 | 1.980 |
-| Goldilocks | full inverse | k = 16 | 130.95 | 5.628 |
-| Goldilocks | full inverse | k = 32 | 474.70 | 21.116 |
-| Goldilocks | full inverse | k = 64 | 1791.3 | 84.208 |
-| Goldilocks | fused erasure | 16+4 | 15.031 | 2.227 |
-| Goldilocks | fused erasure | 32+8 | 44.674 | 5.379 |
-| Goldilocks | fused erasure | 64+8 | 60.583 | 9.335 |
-| Goldilocks | fused erasure | 64+16 | 147.37 | 19.122 |
+## Measurement details
 
-- Host: Intel Core Ultra 7 258V, rustc 1.99.1, `cargo 1.99.1`, default backend
-  resolution, no core pinning.
-- Measured before adoption, from the pre-adoption harness: the elementwise
-  column is the then-stable core, the batched column the candidate core
-  reached through `internals`, run interleaved in one session (30 samples, 3 s
-  measurement, 1 s warm-up per key; the median is reported).
+Measurement method: Criterion 0.8.2, median time per call, pinned to
+`FEC_GOLDEN_CORE=0`, under `rustc 1.98.1`, at revision `903bba2`, harness
+`benches/cauchy_inverse.rs`, against `gfm =2.1.1` (`Ple::redecompose`) and
+`fgf =4.2.1`, on two hosts: Alder Lake (Linux 7.2.6) and Willow Cove
+(Linux 7.2.7).
+
+- Fields: GF(2^8) under the AES polynomial, `Mersenne31`, and `Goldilocks`.
+- Cauchy inputs come from `Cauchy::indexed(k, k)`; Vandermonde evaluation
+  points are the first `n` field points in index order.
 - The fused-erasure geometry `(k, r)` recovers `r` erased rows from `k − r`
   surviving data rows and `r` repairs, as in `bench_fused_erasure`.
-- The GF(2^8) rows are consistent with the elementwise switch recorded above;
-  the batched strategy never wins there, while it leads every Mersenne31 and
-  Goldilocks geometry.
+- `Ple` protocol: one decomposition's storage is refilled from the
+  materialized matrix through `Ple::redecompose` inside the timed loop, so
+  neither an allocation nor a drop is timed. The closed-form paths own their
+  output and scratch buffers outside the timed loop, so no allocation or
+  re-initialization is billed to them.
+- Zero-allocation scope: the `Cauchy` `_scratch` forms
+  (`Cauchy::inverse_into_scratch`, `Cauchy::inverse_into_matrix_scratch`,
+  and the submatrix and fused slice cores) allocate nothing; the counting
+  allocator of `tests/zero_alloc.rs` proves it. `Vandermonde::inverse_into`
+  and `Vandermonde::inverse_into_matrix` allocate their pre-sized
+  polynomial buffers once per call, before the timed work.
+- Competitor survey: `gfm::dense::Ple` is the in-domain elimination
+  baseline. The surveyed non-copyleft libraries operate over GF(2^8) or
+  GF(2^w) byte fields with fixed elimination routines, not over arbitrary
+  `fgf` fields, and none exposes a generic closed-form Cauchy or Vandermonde
+  inversion API: `reed-solomon-erasure` (MIT, GF(2^8) elimination-based
+  submatrix inversion), Intel ISA-L (BSD-3-Clause, GF(2^8)
+  `gf_invert_matrix`), and Jerasure (BSD-3-Clause, GF(2^w) Cauchy coding).
+  `gfm`'s `Ple` is the matched comparison because it runs general
+  elimination over the same arbitrary-field elements these closed forms
+  invert.
