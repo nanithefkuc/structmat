@@ -7,6 +7,21 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Ordered submatrix selection on `Cauchy`: `Cauchy::submatrix` returns the
+  block on explicit row and column positions with its multipliers, and
+  `Cauchy::{submatrix_inverse_into_scratch,
+  submatrix_row_combinations_into_scratch,
+  submatrix_column_coefficients_into_scratch}` invert a scaled square
+  selection — alone, or fused with the weights expressing other rows over it
+  or the coefficients expressing other columns over it — in place. A
+  position repeated within one slice is a `CollisionError`; an
+  out-of-bounds position or a mismatched output is a precondition and
+  panics.
+- The Cauchy inverse and fused cores now select their inversion strategy by
+  field order: elementwise `inv()` at or below 256 elements, Montgomery batch
+  inversion above it. Both strategies write bit-for-bit identical results,
+  and every input with a single defect reports the same colliding pair
+  through both; the threshold is recorded in `BENCHMARKS.md`.
 - Frozen characteristic-two wire fixtures for `Cauchy::indexed`,
   `Cauchy::geometric`, and `Cauchy::from_points` over GF(2^8) (`0x11B`,
   generator `0x03`): the coefficient and inverse bytes a peer regenerates
@@ -81,10 +96,8 @@ All notable changes to this project are documented here. The format follows
   `cauchy_inverse_coefficients_into(row, col, extra, inverse,
   extra_coefficients, scratch)` is now
   `cauchy_inverse_coefficients_into_scratch(inverse, extra_coefficients, row,
-  col, extra, scratch)`, and the `internals` core `cauchy_inverse_into` is
-  now `cauchy_inverse_into_scratch` with the same destination-first order.
-  To migrate, move the destination arguments to the front and append
-  `_scratch`. `cauchy_scratch_len` is unchanged.
+  col, extra, scratch)`. To migrate, move the destination arguments to the
+  front and append `_scratch`. `cauchy_scratch_len` is unchanged.
 - **Breaking:** the `simd` feature is removed. The crate owns no kernels and
   no dispatch surface; `std` alone forwards `std` to the dependencies. To
   migrate, drop `simd` from feature lists; vector kernels remain available

@@ -44,12 +44,15 @@ documented once in the umbrella's root `AGENTS.md`.
 - **`TIERS` is empty** — this crate owns no kernels and no dispatch surface,
   so there is nothing to re-run per backend tier; `just test-tiers` and `just
   cover` run the host path once.
-- **`MIRI` is empty** — non-negotiable 2, no `unsafe` anywhere, so `just
-  unsafe-check` reports that and skips. `COV_IGNORE` is empty: every line
-  counts toward the 95% gate.
+- **`MIRI` is empty** — non-negotiable 2, no `unsafe` in the crate, so
+  `just unsafe-check` reports that and skips. The one test-side exception is
+  the counting global allocator of `tests/common/zero_alloc.rs`, the
+  zero-allocation fixture every scratch form is held to. `COV_IGNORE` is
+  empty: every line counts toward the 95% gate.
 - **Bench target:** `cauchy_inverse` — `just bench-save cauchy_inverse`, then
   `just bench cauchy_inverse`. It compares the closed form against `gfm`'s
-  `Ple`; the record lives in `BENCHMARKS.md`.
+  `Ple`; the record lives in `BENCHMARKS.md`, which also carries the measured
+  inversion-strategy threshold the cores select by field order.
 - **`just cross`** builds the `no_std` closure for
   `aarch64-unknown-linux-gnu` and `wasm32-unknown-unknown` via
   `just cross-target <TARGET>`, the two targets the host cannot execute;
@@ -74,6 +77,19 @@ documented once in the umbrella's root `AGENTS.md`.
   slice-level closed-form cores in `src/cauchy/inverse.rs`. `Clone` on
   `Cauchy` and `Vandermonde` is a manual `impl<F: Field>`: a derive would
   add `F: Clone` to the inventory's bounds.
+
+## Residue ledger
+
+Test-only; the library surface has none (non-negotiable 2). Entries follow
+the umbrella's residue classes.
+
+- `tests/common/zero_alloc.rs` — the counting global allocator. Class 4 of
+  the umbrella's residue classes: the `unsafe impl GlobalAlloc` forwards
+  every allocation request to
+  `std::alloc::System`, whose allocation contract is the caller's to honor.
+  Each `unsafe fn` passes its arguments through unchanged and returns the
+  result uninspected, so MEMORY VALIDITY and ALIASING remain `System`'s own
+  contract; the wrapper only counts calls on the tracking thread.
 
 ## Working here
 
@@ -109,6 +125,9 @@ documented once in the umbrella's root `AGENTS.md`.
   fixtures (GF(2^8) under `0x11B`, generator `0x03`); its expected bytes
   come from an arithmetic derivation outside this crate and change only as a
   format break.
+- `tests/zero_alloc.rs` proves the scratch forms — the slice-level cores,
+  the whole-matrix forms, and the submatrix forms on their success and error
+  paths — allocate nothing, through that counting allocator.
 - Checks run through recipes, never bare `cargo`: `just validate` is the
   pull-request gate, `just msrv` the minimum-toolchain check, and `just
   cross` the foreign-target type-check. Run `just doctor` before assuming a
@@ -131,9 +150,10 @@ compatibility promise.
 
 New stable items are placed by this ordered first-match list:
 
-1. A structured matrix, its closed-form inverse or product kernel, the
-   scratch-size query for one of them, or a generic field-element operation
-   shared by several constructions goes at the crate root.
+1. A structured matrix, its closed-form inverse or product kernel, a
+   selection on one (the `Cauchy::submatrix*` forms), the scratch-size query
+   for one of them, or a generic field-element operation shared by several
+   constructions goes at the crate root.
 2. A slice-level form that exists only to drive a benchmark or a downstream
    experiment goes in `internals`.
 3. An error type for a construction or kernel condition goes at the crate
@@ -161,18 +181,30 @@ moving a row is an API change.
     `Vandermonde::coefficient`;
   - output shapes and lengths: `Cauchy::{materialize_into,
     materialize_into_matrix, inverse_into_scratch,
-    inverse_into_matrix_scratch}` and `Vandermonde::{materialize_into,
-    materialize_into_matrix, inverse_into, inverse_into_matrix}`;
+    inverse_into_matrix_scratch, submatrix_inverse_into_scratch,
+    submatrix_row_combinations_into_scratch,
+    submatrix_column_coefficients_into_scratch}` and
+    `Vandermonde::{materialize_into, materialize_into_matrix, inverse_into,
+    inverse_into_matrix}`, the submatrix forms rejecting a non-square base
+    selection and a fused destination not `extra.len() * k` long;
+  - selection bounds: `Cauchy::{submatrix, submatrix_inverse_into_scratch,
+    submatrix_row_combinations_into_scratch,
+    submatrix_column_coefficients_into_scratch}`, which reject a position
+    at or above the row or column count it selects from;
   - slice lengths and scratch size: `cauchy_inverse_into_scratch`,
     `cauchy_inverse_coefficients_into_scratch`,
     `cauchy_row_combinations_into_scratch`, `Cauchy::inverse_into_scratch`,
-    and `Cauchy::inverse_into_matrix_scratch`, which reject a `col` set
-    shorter or longer than `row`, an `inverse` slice not `k * k` long, a
-    fused destination not `extra.len() * k` long, and a `scratch` shorter
-    than `cauchy_scratch_len(k)`;
+    `Cauchy::inverse_into_matrix_scratch`, and the three submatrix forms,
+    which reject a `col` set shorter or longer than `row`, an `inverse`
+    slice not `k * k` long, a fused destination not `extra.len() * k` long,
+    and a `scratch` shorter than `cauchy_scratch_len(k)`;
   - multiplier length: `Cauchy::with_scales`;
   - generator value: `Cauchy::geometric` with a zero generator, which has no
-    multiplicative order.
+    multiplicative order;
+  - arithmetic overflow: `Cauchy::{indexed, geometric}` panic when `k + m`
+    overflows `usize` after the capacity check and the wraparound walk have
+    passed; the `u128` sum each uses for its own check cannot distinguish
+    this on its own.
 
 - **E4 — recoverable, data-dependent construction outcomes.** These return
   `Result`, and each error type implements `core::error::Error`
@@ -180,7 +212,11 @@ moving a row is an API change.
   - `CapacityError` when a construction needs more distinct points than the
     field holds (`Cauchy::indexed`);
   - `CollisionError` when two construction points coincide, carrying the
-    axis and index of both repeat positions;
+    axis and index of both repeat positions — also when a position repeats
+    within one selection slice of `Cauchy::{submatrix,
+    submatrix_inverse_into_scratch, submatrix_row_combinations_into_scratch,
+    submatrix_column_coefficients_into_scratch}`, where the indices are
+    positions within that slice;
   - `ZeroScaleError` when a Cauchy row or column multiplier is zero,
     carrying the axis and the offending index.
 - **Allocator.** Allocation failure is not classified: `Vec` growth aborts

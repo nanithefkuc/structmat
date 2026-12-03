@@ -10,7 +10,11 @@ use fgf::{Elem, Field, FieldBuffer, FieldElem};
 
 use gfm::dense::Matrix;
 
-use super::inverse::{emit_inverse, scaled_inverse_factors};
+use super::inverse::{
+    SelectedFactors, check_scratch, emit_fused_batched, emit_inverse, emit_inverse_batched,
+    emit_inverse_batched_rows, emit_inverse_into_slice, node_denominator, node_products,
+    selected_factors, split_node_scratch, use_batched,
+};
 use crate::{CapacityError, CollisionAxis, CollisionError, ScaleAxis, ZeroScaleError};
 
 /// A Cauchy matrix over field `F`, defined by disjoint index sets `X`
@@ -21,6 +25,16 @@ use crate::{CapacityError, CollisionAxis, CollisionError, ScaleAxis, ZeroScaleEr
 /// constructors keep every multiplier at one and
 /// [`Cauchy::with_scales`] attaches explicit ones. It is not materialized
 /// unless asked; coefficients are recomputed on access.
+///
+/// # Representation
+///
+/// The multipliers are stored as two element vectors of the same length as
+/// their point sets, filled with one by the unscaled constructors, so
+/// [`Cauchy::row_scales`] and [`Cauchy::col_scales`] return a borrowed
+/// slice of every matrix and the scaled and unscaled inverse cores read the
+/// same layout. An unscaled construction allocates those two unit vectors
+/// beside its two point vectors; no operation on a constructed matrix
+/// allocates beyond its documented output.
 pub struct Cauchy<F: Field> {
     row: Vec<Elem<F>>,
     col: Vec<Elem<F>>,
@@ -39,6 +53,54 @@ impl<F: Field> Clone for Cauchy<F> {
             field: PhantomData,
         }
     }
+}
+
+/// Checks that every index of a selection is below `len`, naming the
+/// operation and the offending operand.
+fn check_selection(operation: &str, operand: &str, indices: &[usize], len: usize, axis: &str) {
+    for &index in indices {
+        assert!(
+            index < len,
+            "{operation}: {operand} index {index} is at or above {len} {axis}"
+        );
+    }
+}
+
+/// Checks that no index repeats within one selection slice. Positions, not
+/// the selected indices, are reported: the earlier occurrence first.
+fn check_distinct(axis: CollisionAxis, indices: &[usize]) -> Result<(), CollisionError> {
+    if let Some(second) = (1..indices.len()).find(|&p| indices[..p].contains(&indices[p])) {
+        let first = indices[..second]
+            .iter()
+            .position(|&q| q == indices[second])
+            .expect("a contained index has an earlier position");
+        return Err(CollisionError {
+            first_axis: axis,
+            first_index: first,
+            second_axis: axis,
+            second_index: second,
+        });
+    }
+    Ok(())
+}
+
+/// Checks that a destination holds `a * b` elements.
+fn check_area<F: Field>(
+    operation: &str,
+    operand: &str,
+    destination: &[Elem<F>],
+    a: usize,
+    b: usize,
+) {
+    let area = a
+        .checked_mul(b)
+        .unwrap_or_else(|| panic!("{operation}: product overflows usize"));
+    assert_eq!(
+        destination.len(),
+        area,
+        "{operation}: {operand} has {} entries where {a} * {b} = {area} were required",
+        destination.len()
+    );
 }
 
 impl<F: Field> Cauchy<F> {
@@ -100,9 +162,11 @@ impl<F: Field> Cauchy<F> {
     ///
     /// # Panics
     ///
-    /// Never in practice: the capacity check guarantees every drawn index is
-    /// below the field order, so the [`FieldElem::from_index`] conversion
-    /// cannot fail.
+    /// Panics when `k + m` overflows `usize` while remaining at or below the
+    /// field order, which the capacity check over `u128` cannot distinguish
+    /// on its own. Never otherwise in practice: the capacity check
+    /// guarantees every drawn index is below the field order, so the
+    /// [`FieldElem::from_index`] conversion cannot fail.
     pub fn indexed(k: usize, m: usize) -> Result<Self, CapacityError> {
         let total = (k as u128) + (m as u128);
         if total > F::ORDER {
@@ -113,7 +177,7 @@ impl<F: Field> Cauchy<F> {
         }
         let total = k
             .checked_add(m)
-            .expect("cauchy indexed: k + m at or below the field order fits usize");
+            .expect("cauchy indexed: k + m overflows usize");
         let row: Vec<Elem<F>> = (0..k as u128)
             .map(|i| Elem::<F>::from_index(i).expect("indexed point is below the field order"))
             .collect();
@@ -153,11 +217,15 @@ impl<F: Field> Cauchy<F> {
     /// the powers to stay distinct — detected in `O(k + m)` through the
     /// wraparound `g^e = g⁰`, which a cyclic group's first repeat always
     /// takes. The first repeat pairs exponent `0` with the exponent at
-    /// which the orbit closes.
+    /// which the orbit closes, each mapped to its own axis: an empty row
+    /// set reports column positions.
     ///
     /// # Panics
     ///
-    /// Panics if `g` is zero, which has no multiplicative order.
+    /// Panics when `k + m` overflows `usize` after the walk has found no
+    /// wraparound below the field order, which the `u128` sum cannot
+    /// distinguish on its own. Panics if `g` is zero, which has no
+    /// multiplicative order.
     pub fn geometric(k: usize, m: usize, g: Elem<F>) -> Result<Self, CollisionError> {
         assert!(!g.is_zero(), "cauchy geometric: generator g is zero");
         let total = (k as u128) + (m as u128);
@@ -176,11 +244,13 @@ impl<F: Field> Cauchy<F> {
         for e in 1..limit {
             power = power.mul(g);
             if power.is_one() {
-                // g^e == g⁰: the multiplicative order wrapped.
+                // g^e == g⁰: the multiplicative order wrapped. Exponent 0
+                // maps through the same axis helper as its partner.
+                let (first_axis, first_index) = axis(0);
                 let (second_axis, second_index) = axis(usize::try_from(e).unwrap_or(usize::MAX));
                 return Err(CollisionError {
-                    first_axis: CollisionAxis::Row,
-                    first_index: 0,
+                    first_axis,
+                    first_index,
                     second_axis,
                     second_index,
                 });
@@ -188,7 +258,9 @@ impl<F: Field> Cauchy<F> {
         }
         // The walk found no wrap below min(k + m, ORDER), so the request
         // fits the field and can be allocated.
-        let total = usize::try_from(total).unwrap_or(usize::MAX);
+        let total = k
+            .checked_add(m)
+            .expect("cauchy geometric: k + m overflows usize");
         let mut points: Vec<Elem<F>> = Vec::with_capacity(total);
         let mut power = Elem::<F>::ONE;
         for _ in 0..total {
@@ -377,19 +449,528 @@ impl<F: Field> Cauchy<F> {
             "cauchy inverse_into_scratch: output has {} entries where k * k = {area} were required",
             out.len()
         );
-        let factors = scaled_inverse_factors::<F>(
-            &self.row,
-            &self.col,
-            &self.row_scales,
-            &self.col_scales,
-            scratch,
-            "cauchy inverse_into_scratch",
-        )?;
+        let factors = self
+            .whole_factors(k, scratch, "cauchy inverse_into_scratch")?
+            .0;
         let (row_factors, col_factors) = factors.split_at_mut(k);
-        emit_inverse::<F>(&self.row, &self.col, row_factors, col_factors, |j, i, v| {
-            out[j * k + i] = v;
-        });
+        if use_batched::<F>() {
+            emit_inverse_batched::<F, _, _>(
+                k,
+                |i| self.row[i],
+                |j| self.col[j],
+                row_factors,
+                col_factors,
+                out,
+            );
+        } else {
+            emit_inverse_into_slice::<F, _, _>(
+                k,
+                |i| self.row[i],
+                |j| self.col[j],
+                row_factors,
+                col_factors,
+                out,
+            );
+        }
         Ok(())
+    }
+
+    /// The square submatrix on the selected row and column positions, in the
+    /// exact order given, with the multipliers of those positions.
+    ///
+    /// The result is again a [`Cauchy`]: a submatrix of a Cauchy matrix over
+    /// distinct positions is Cauchy, so it is nonsingular whenever square.
+    /// Positions may repeat across the two slices — a row position and a
+    /// column position name different point sets — but not within one.
+    ///
+    /// # Errors
+    ///
+    /// [`CollisionError`] when a position repeats within `row_indices` or
+    /// within `col_indices`; the error carries the axis and the two
+    /// positions within that slice.
+    ///
+    /// # Panics
+    ///
+    /// Panics, naming the operation and the offending operand, when a
+    /// position is at or above the row or column count.
+    pub fn submatrix(
+        &self,
+        row_indices: &[usize],
+        col_indices: &[usize],
+    ) -> Result<Self, CollisionError> {
+        check_selection(
+            "cauchy submatrix",
+            "row_indices",
+            row_indices,
+            self.rows(),
+            "rows",
+        );
+        check_selection(
+            "cauchy submatrix",
+            "col_indices",
+            col_indices,
+            self.cols(),
+            "columns",
+        );
+        check_distinct(CollisionAxis::Row, row_indices)?;
+        check_distinct(CollisionAxis::Col, col_indices)?;
+        Ok(Self {
+            row: row_indices.iter().map(|&i| self.row[i]).collect(),
+            col: col_indices.iter().map(|&j| self.col[j]).collect(),
+            row_scales: row_indices.iter().map(|&i| self.row_scales[i]).collect(),
+            col_scales: col_indices.iter().map(|&j| self.col_scales[j]).collect(),
+            field: PhantomData,
+        })
+    }
+
+    /// Checks the square selection shared by the submatrix inverse forms and
+    /// returns its order `k`.
+    fn check_square_selection(
+        &self,
+        operation: &str,
+        base_rows: &[usize],
+        base_cols: &[usize],
+    ) -> usize {
+        let k = base_rows.len();
+        assert_eq!(
+            base_cols.len(),
+            k,
+            "{operation}: requires a square selection, {k} rows by {} columns",
+            base_cols.len()
+        );
+        check_selection(operation, "base_rows", base_rows, self.rows(), "rows");
+        check_selection(operation, "base_cols", base_cols, self.cols(), "columns");
+        k
+    }
+
+    /// The scaled Lagrange factor pairs of the square selection, with the
+    /// scratch the fused forms need after them.
+    fn selection_factors<'a>(
+        &'a self,
+        k: usize,
+        base_rows: &[usize],
+        base_cols: &[usize],
+        scratch: &'a mut [Elem<F>],
+        operation: &str,
+    ) -> SelectedFactors<'a, F> {
+        selected_factors::<F, _, _, _, _>(
+            k,
+            |i| self.row[base_rows[i]],
+            |j| self.col[base_cols[j]],
+            |i| self.row_scales[base_rows[i]],
+            |j| self.col_scales[base_cols[j]],
+            scratch,
+            operation,
+        )
+    }
+
+    /// Writes the inverse of the scaled square submatrix `G[I, J]` on the
+    /// selected row positions `I = row_indices` and column positions
+    /// `J = col_indices` into `inverse`, row-major `k × k`, with no
+    /// allocation.
+    ///
+    /// Every square submatrix of a Cauchy matrix is Cauchy, so the closed
+    /// form applies to the selected points and multipliers directly: the
+    /// cores read them through the position slices and gather nothing. The
+    /// within-slice distinctness of the selection is validated through
+    /// [`FieldElem::is_zero`] on the Lagrange denominators, and no output
+    /// element is written on the error path.
+    ///
+    /// # Errors
+    ///
+    /// [`CollisionError`] when a position repeats within either slice, or
+    /// the selected points collide; the error carries the axis and the two
+    /// positions within the selection.
+    ///
+    /// # Panics
+    ///
+    /// Panics, naming the operation and the offending operand, unless the
+    /// selection is square, every position is within bounds, `inverse` holds
+    /// `k * k` elements, and `scratch` holds at least `cauchy_scratch_len(k)`
+    /// elements.
+    pub fn submatrix_inverse_into_scratch(
+        &self,
+        inverse: &mut [Elem<F>],
+        row_indices: &[usize],
+        col_indices: &[usize],
+        scratch: &mut [Elem<F>],
+    ) -> Result<(), CollisionError> {
+        const OPERATION: &str = "cauchy submatrix_inverse_into_scratch";
+        let k = self.check_square_selection(OPERATION, row_indices, col_indices);
+        check_area::<F>(OPERATION, "inverse", inverse, k, k);
+        let factors = self
+            .selection_factors(k, row_indices, col_indices, scratch, OPERATION)?
+            .0;
+        let (row_factors, col_factors) = factors.split_at_mut(k);
+        let row = |i: usize| self.row[row_indices[i]];
+        let col = |j: usize| self.col[col_indices[j]];
+        if use_batched::<F>() {
+            emit_inverse_batched::<F, _, _>(k, row, col, row_factors, col_factors, inverse);
+        } else {
+            emit_inverse_into_slice::<F, _, _>(k, row, col, row_factors, col_factors, inverse);
+        }
+        Ok(())
+    }
+
+    /// Writes the inverse of the scaled square submatrix `G[I, J]` and the
+    /// weights that express other rows of this matrix over it.
+    ///
+    /// For the row selection `I = base_rows` and column selection
+    /// `J = base_cols`, `inverse` receives `G[I, J]⁻¹`, row-major `k × k`,
+    /// exactly as [`Cauchy::submatrix_inverse_into_scratch`] writes it. For
+    /// every position `z` in `extra_rows`, the corresponding row of
+    /// `row_combinations` receives `G[z, J] · G[I, J]⁻¹`, row-major
+    /// `[extra_row][base_row]`: the row `G[z, J]` equals
+    /// `Σ_i w_i · G[I, J]`'s row `i`. The column multipliers cancel between
+    /// the two factors, so each weight is the unscaled Cauchy weight times
+    /// `r_z / r_i`; a base-row position repeated in `extra_rows` yields its
+    /// unit vector, and repeats within `extra_rows` are harmless.
+    ///
+    /// An extra row position names this matrix's row set, which is disjoint
+    /// from its column set, so every extra denominator is nonzero by
+    /// construction and only the base selection is validated. No output
+    /// element is written on the error path and nothing is allocated.
+    ///
+    /// # Errors
+    ///
+    /// [`CollisionError`] when a position repeats within `base_rows` or
+    /// within `base_cols`; the error carries the axis and the two positions
+    /// within that slice.
+    ///
+    /// # Panics
+    ///
+    /// Panics, naming the operation and the offending operand, unless the
+    /// base selection is square, every position is within bounds, `inverse`
+    /// holds `k * k` elements, `row_combinations` holds
+    /// `extra_rows.len() * k` elements, and `scratch` holds at least
+    /// `cauchy_scratch_len(k)` elements.
+    pub fn submatrix_row_combinations_into_scratch(
+        &self,
+        inverse: &mut [Elem<F>],
+        row_combinations: &mut [Elem<F>],
+        base_rows: &[usize],
+        base_cols: &[usize],
+        extra_rows: &[usize],
+        scratch: &mut [Elem<F>],
+    ) -> Result<(), CollisionError> {
+        const OPERATION: &str = "cauchy submatrix_row_combinations_into_scratch";
+        let k = self.check_square_selection(OPERATION, base_rows, base_cols);
+        check_selection(OPERATION, "extra_rows", extra_rows, self.rows(), "rows");
+        check_area::<F>(OPERATION, "inverse", inverse, k, k);
+        check_area::<F>(
+            OPERATION,
+            "row_combinations",
+            row_combinations,
+            extra_rows.len(),
+            k,
+        );
+        if k == 0 {
+            // An empty base selection has no inverse and empty fused rows;
+            // the batched cores cannot peel through an empty output.
+            return Ok(());
+        }
+        let (factors, rest) =
+            self.selection_factors(k, base_rows, base_cols, scratch, OPERATION)?;
+        let (row_factors, col_factors) = factors.split_at_mut(k);
+        if use_batched::<F>() {
+            self.emit_row_combinations_batched(
+                k,
+                base_rows,
+                base_cols,
+                extra_rows,
+                row_factors,
+                col_factors,
+                rest,
+                inverse,
+                row_combinations,
+            );
+        } else {
+            self.emit_row_combinations_elementwise(
+                k,
+                base_rows,
+                base_cols,
+                extra_rows,
+                row_factors,
+                col_factors,
+                rest,
+                inverse,
+                row_combinations,
+            );
+        }
+        Ok(())
+    }
+
+    /// The fused rows of [`Self::submatrix_row_combinations_into_scratch`]
+    /// through the batch-inverting strategy: the inverse through
+    /// [`emit_inverse_batched`], the extra-row column denominators
+    /// batch-inverted through the first entry of each fused row by
+    /// [`emit_fused_batched`].
+    #[allow(clippy::too_many_arguments)]
+    fn emit_row_combinations_batched(
+        &self,
+        k: usize,
+        base_rows: &[usize],
+        base_cols: &[usize],
+        extra_rows: &[usize],
+        row_factors: &[Elem<F>],
+        col_factors: &[Elem<F>],
+        rest: &mut [Elem<F>],
+        inverse: &mut [Elem<F>],
+        row_combinations: &mut [Elem<F>],
+    ) {
+        let row = |i: usize| self.row[base_rows[i]];
+        let col = |j: usize| self.col[base_cols[j]];
+        emit_inverse_batched::<F, _, _>(k, row, col, row_factors, col_factors, inverse);
+        let (prefix, suffix) = split_node_scratch::<F>(k, rest);
+        emit_fused_batched::<F, _, _, _, _>(
+            k,
+            extra_rows.len(),
+            |p| self.row[extra_rows[p]],
+            |z| node_denominator::<F, _>(z, k, col),
+            row,
+            |p, i| row_factors[i].mul(self.row_scales[extra_rows[p]]),
+            row_combinations,
+            prefix,
+            suffix,
+        );
+    }
+
+    /// The fused rows of [`Self::submatrix_row_combinations_into_scratch`]
+    /// through the elementwise strategy: the inverse through
+    /// [`emit_inverse_into_slice`], one inversion per extra row's
+    /// column-denominator product.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_row_combinations_elementwise(
+        &self,
+        k: usize,
+        base_rows: &[usize],
+        base_cols: &[usize],
+        extra_rows: &[usize],
+        row_factors: &[Elem<F>],
+        col_factors: &[Elem<F>],
+        rest: &mut [Elem<F>],
+        inverse: &mut [Elem<F>],
+        row_combinations: &mut [Elem<F>],
+    ) {
+        let row = |i: usize| self.row[base_rows[i]];
+        let col = |j: usize| self.col[base_cols[j]];
+        emit_inverse_into_slice::<F, _, _>(k, row, col, row_factors, col_factors, inverse);
+        let (prefix, suffix) = split_node_scratch::<F>(k, rest);
+        for (p, &position) in extra_rows.iter().enumerate() {
+            let z = self.row[position];
+            // ∏_h (z − y_h) over the selected columns: nonzero, since the
+            // row and column point sets are disjoint.
+            let denominator_inv = node_denominator::<F, _>(z, k, col).inv();
+            node_products::<F, _>(k, row, z, prefix, suffix);
+            let scale = self.row_scales[position];
+            for i in 0..k {
+                row_combinations[p * k + i] = row_factors[i]
+                    .mul(scale)
+                    .mul(prefix[i])
+                    .mul(suffix[i + 1])
+                    .mul(denominator_inv);
+            }
+        }
+    }
+
+    /// Writes the inverse of the scaled square submatrix `G[I, J]` and its
+    /// products with other columns of this matrix.
+    ///
+    /// For the row selection `I = base_rows` and column selection
+    /// `J = base_cols`, `inverse` receives `G[I, J]⁻¹`, row-major `k × k`,
+    /// exactly as [`Cauchy::submatrix_inverse_into_scratch`] writes it. For
+    /// every position `z` in `extra_cols`, the corresponding row of
+    /// `col_coefficients` receives `G[I, J]⁻¹ · G[I, z]`, row-major
+    /// `[extra_col][base_col]`: the column `G[I, z]` equals
+    /// `Σ_j c_j · G[I, J]`'s column `j`. The row multipliers cancel between
+    /// the two factors, so each coefficient is the unscaled Cauchy
+    /// coefficient times `s_z / s_j` — the fused column solve is
+    /// `s_z · D_s⁻¹ · C₀⁻¹ · c₀(z)` over the unscaled core's solve
+    /// `c₀(z) = C₀[I, J]⁻¹ · C₀[I, z]`. A base-column position repeated in
+    /// `extra_cols` yields its unit vector, and repeats within `extra_cols`
+    /// are harmless.
+    ///
+    /// An extra column position names this matrix's column set, which is
+    /// disjoint from its row set, so every extra denominator is nonzero by
+    /// construction and only the base selection is validated. No output
+    /// element is written on the error path and nothing is allocated.
+    ///
+    /// # Errors
+    ///
+    /// [`CollisionError`] when a position repeats within `base_rows` or
+    /// within `base_cols`; the error carries the axis and the two positions
+    /// within that slice.
+    ///
+    /// # Panics
+    ///
+    /// Panics, naming the operation and the offending operand, unless the
+    /// base selection is square, every position is within bounds, `inverse`
+    /// holds `k * k` elements, `col_coefficients` holds
+    /// `extra_cols.len() * k` elements, and `scratch` holds at least
+    /// `cauchy_scratch_len(k)` elements.
+    pub fn submatrix_column_coefficients_into_scratch(
+        &self,
+        inverse: &mut [Elem<F>],
+        col_coefficients: &mut [Elem<F>],
+        base_rows: &[usize],
+        base_cols: &[usize],
+        extra_cols: &[usize],
+        scratch: &mut [Elem<F>],
+    ) -> Result<(), CollisionError> {
+        const OPERATION: &str = "cauchy submatrix_column_coefficients_into_scratch";
+        let k = self.check_square_selection(OPERATION, base_rows, base_cols);
+        check_selection(OPERATION, "extra_cols", extra_cols, self.cols(), "columns");
+        check_area::<F>(OPERATION, "inverse", inverse, k, k);
+        check_area::<F>(
+            OPERATION,
+            "col_coefficients",
+            col_coefficients,
+            extra_cols.len(),
+            k,
+        );
+        if k == 0 {
+            // An empty base selection has no inverse and empty fused rows;
+            // the batched cores cannot peel through an empty output.
+            return Ok(());
+        }
+        let (factors, rest) =
+            self.selection_factors(k, base_rows, base_cols, scratch, OPERATION)?;
+        let (row_factors, col_factors) = factors.split_at_mut(k);
+        if use_batched::<F>() {
+            self.emit_column_coefficients_batched(
+                k,
+                base_rows,
+                base_cols,
+                extra_cols,
+                row_factors,
+                col_factors,
+                rest,
+                inverse,
+                col_coefficients,
+            );
+        } else {
+            self.emit_column_coefficients_elementwise(
+                k,
+                base_rows,
+                base_cols,
+                extra_cols,
+                row_factors,
+                col_factors,
+                rest,
+                inverse,
+                col_coefficients,
+            );
+        }
+        Ok(())
+    }
+
+    /// The fused columns of [`Self::submatrix_column_coefficients_into_scratch`]
+    /// through the batch-inverting strategy: the inverse through
+    /// [`emit_inverse_batched`], the extra-column row denominators
+    /// batch-inverted through the first entry of each fused column row by
+    /// [`emit_fused_batched`].
+    #[allow(clippy::too_many_arguments)]
+    fn emit_column_coefficients_batched(
+        &self,
+        k: usize,
+        base_rows: &[usize],
+        base_cols: &[usize],
+        extra_cols: &[usize],
+        row_factors: &[Elem<F>],
+        col_factors: &[Elem<F>],
+        rest: &mut [Elem<F>],
+        inverse: &mut [Elem<F>],
+        col_coefficients: &mut [Elem<F>],
+    ) {
+        let row = |i: usize| self.row[base_rows[i]];
+        let col = |j: usize| self.col[base_cols[j]];
+        emit_inverse_batched::<F, _, _>(k, row, col, row_factors, col_factors, inverse);
+        let (prefix, suffix) = split_node_scratch::<F>(k, rest);
+        emit_fused_batched::<F, _, _, _, _>(
+            k,
+            extra_cols.len(),
+            |t| self.col[extra_cols[t]],
+            |z| node_denominator::<F, _>(z, k, row),
+            col,
+            |t, j| col_factors[j].mul(self.col_scales[extra_cols[t]]),
+            col_coefficients,
+            prefix,
+            suffix,
+        );
+    }
+
+    /// The fused columns of [`Self::submatrix_column_coefficients_into_scratch`]
+    /// through the elementwise strategy: the inverse through
+    /// [`emit_inverse_into_slice`], one inversion per extra column's
+    /// row-denominator product.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_column_coefficients_elementwise(
+        &self,
+        k: usize,
+        base_rows: &[usize],
+        base_cols: &[usize],
+        extra_cols: &[usize],
+        row_factors: &[Elem<F>],
+        col_factors: &[Elem<F>],
+        rest: &mut [Elem<F>],
+        inverse: &mut [Elem<F>],
+        col_coefficients: &mut [Elem<F>],
+    ) {
+        let row = |i: usize| self.row[base_rows[i]];
+        let col = |j: usize| self.col[base_cols[j]];
+        emit_inverse_into_slice::<F, _, _>(k, row, col, row_factors, col_factors, inverse);
+        let (prefix, suffix) = split_node_scratch::<F>(k, rest);
+        for (t, &position) in extra_cols.iter().enumerate() {
+            let z = self.col[position];
+            // ∏_l (z − x_l) over the selected rows: nonzero, since the row
+            // and column point sets are disjoint.
+            let row_product_inv = node_denominator::<F, _>(z, k, row).inv();
+            node_products::<F, _>(k, col, z, prefix, suffix);
+            let scale = self.col_scales[position];
+            for j in 0..k {
+                col_coefficients[t * k + j] = col_factors[j]
+                    .mul(scale)
+                    .mul(prefix[j])
+                    .mul(suffix[j + 1])
+                    .mul(row_product_inv);
+            }
+        }
+    }
+
+    /// The scaled Lagrange factor pairs of the whole square matrix.
+    fn whole_factors<'a>(
+        &'a self,
+        k: usize,
+        scratch: &'a mut [Elem<F>],
+        operation: &str,
+    ) -> SelectedFactors<'a, F> {
+        check_scratch(operation, k, scratch);
+        selected_factors::<F, _, _, _, _>(
+            k,
+            |i| self.row[i],
+            |j| self.col[j],
+            |i| self.row_scales[i],
+            |j| self.col_scales[j],
+            scratch,
+            operation,
+        )
+    }
+
+    /// Emits `G⁻¹` of the whole square matrix through `sink` as
+    /// `(j, i, value)`.
+    fn emit_inverse(
+        &self,
+        row_factors: &[Elem<F>],
+        col_factors: &[Elem<F>],
+        sink: impl FnMut(usize, usize, Elem<F>),
+    ) {
+        emit_inverse::<F, _, _>(
+            |i| self.row[i],
+            |j| self.col[j],
+            row_factors,
+            col_factors,
+            sink,
+        );
     }
 }
 
@@ -448,18 +1029,27 @@ impl<F: FieldBuffer> Cauchy<F> {
             (k, k),
             "cauchy inverse_into_matrix_scratch: output shape mismatch"
         );
-        let factors = scaled_inverse_factors::<F>(
-            &self.row,
-            &self.col,
-            &self.row_scales,
-            &self.col_scales,
-            scratch,
-            "cauchy inverse_into_matrix_scratch",
-        )?;
+        let (factors, rest) =
+            self.whole_factors(k, scratch, "cauchy inverse_into_matrix_scratch")?;
         let (row_factors, col_factors) = factors.split_at_mut(k);
-        emit_inverse::<F>(&self.row, &self.col, row_factors, col_factors, |j, i, v| {
-            out.set(j, i, v);
-        });
+        if use_batched::<F>() {
+            // The matrix owns its own layout, so each row's `k` differences
+            // are batch-inverted through the prefix/suffix half of `scratch`
+            // instead of the output buffer.
+            emit_inverse_batched_rows::<F, _, _, _>(
+                k,
+                |i| self.row[i],
+                |j| self.col[j],
+                row_factors,
+                col_factors,
+                rest,
+                |j, i, v| out.set(j, i, v),
+            );
+        } else {
+            self.emit_inverse(row_factors, col_factors, |j, i, v| {
+                out.set(j, i, v);
+            });
+        }
         Ok(())
     }
 }

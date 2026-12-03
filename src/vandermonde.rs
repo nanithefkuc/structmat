@@ -195,34 +195,15 @@ impl<F: FieldBuffer> Vandermonde<F> {
             "vandermonde inverse_into: output has {} entries where n * n = {area} were required",
             out.len()
         );
-        if n == 0 {
-            return;
-        }
-        // Master polynomial P(x) = ∏_m (x − x_m), degree n, monic, built
-        // through the shared poly-ring crate.
-        let mut master = Polynomial::<F>::one().expect("one is a constant");
-        for &xm in &self.points {
-            let linear = Polynomial::<F>::from_coefficients(&[xm.neg(), Elem::<F>::ONE])
-                .expect("linear factor x − x_m");
-            master = master.multiply(&linear).expect("master product");
-        }
-        // For each point, N_i(x) = P(x) / (x − x_i) and the normalizer
-        // d_i = N_i(x_i) = ∏_{m≠i}(x_i − x_m). The coefficient vector of
-        // N_i / d_i is column i of V⁻¹.
-        for (i, &xi) in self.points.iter().enumerate() {
-            let linear = Polynomial::<F>::from_coefficients(&[xi.neg(), Elem::<F>::ONE])
-                .expect("linear factor x − x_i");
-            let (quotient, remainder) = master.div_rem(&linear).expect("exact linear factor");
-            debug_assert!(remainder.is_zero());
-            let inv_di = quotient.evaluate(xi).inv();
+        self.inverse_columns(|i, inv_di, quotient| {
             for (j, coefficient) in quotient.coefficients().enumerate() {
                 out[j * n + i] = coefficient.mul(inv_di);
             }
-        }
+        });
     }
 
     /// Writes `V⁻¹` into the dense `gfm` matrix via Lagrange interpolation,
-    /// `O(n²)`, computed through a temporary row-major `n × n` buffer.
+    /// `O(n²)`, directly through `out.set`.
     ///
     /// # Panics
     ///
@@ -235,15 +216,69 @@ impl<F: FieldBuffer> Vandermonde<F> {
             (n, n),
             "vandermonde inverse_into_matrix: output shape mismatch"
         );
-        if n == 0 {
-            return;
-        }
-        let mut buf = alloc::vec![Elem::<F>::ZERO; n * n];
-        self.inverse_into(&mut buf);
-        for (r, row_values) in buf.chunks_exact(n).enumerate() {
-            for (c, value) in row_values.iter().enumerate() {
-                out.set(r, c, *value);
+        self.inverse_columns(|i, inv_di, quotient| {
+            for (j, coefficient) in quotient.coefficients().enumerate() {
+                out.set(j, i, coefficient.mul(inv_di));
             }
+        });
+    }
+
+    /// Passes each Lagrange basis column to `emit` as its point index, the
+    /// inverse of its normalizer `d_i`, and the numerator `N_i = P / (x − x_i)`
+    /// whose scaled coefficients form the column.
+    ///
+    /// The master polynomial `P(x) = ∏_m (x − x_m)` is built once, and the
+    /// linear factor, product, quotient, and remainder are a fixed set of
+    /// `poly-ring` buffers reused across the points through `multiply_into`,
+    /// `set_coefficient`, and `div_rem_into`, so no polynomial is allocated
+    /// inside either loop.
+    fn inverse_columns(&self, mut emit: impl FnMut(usize, Elem<F>, &Polynomial<F>)) {
+        let n = self.points.len();
+        let mut master = Polynomial::<F>::zero();
+        let mut product = Polynomial::<F>::zero();
+        let mut linear = Polynomial::<F>::from_coefficients(&[Elem::<F>::ZERO, Elem::<F>::ONE])
+            .expect("linear factor x");
+        // The largest shape each reused buffer takes: the master and the
+        // product alternate through the swap and each reaches degree `n`
+        // (`n + 1` coefficients), the quotient degree `n - 1`, and the
+        // remainder degree zero. Reserving up front keeps both loops free
+        // of reallocation. `resize_coefficients` zero-fills, so the master
+        // constant term is written after the reservation.
+        master.resize_coefficients(n + 1).expect("master presize");
+        master.set_zero();
+        product.resize_coefficients(n + 1).expect("product presize");
+        product.set_zero();
+        master
+            .set_coefficient(0, Elem::<F>::ONE)
+            .expect("master constant");
+        for &xm in &self.points {
+            linear
+                .set_coefficient(0, xm.neg())
+                .expect("linear factor buffer");
+            master
+                .multiply_into(&linear, &mut product)
+                .expect("master product");
+            core::mem::swap(&mut master, &mut product);
+        }
+
+        // For each point, N_i(x) = P(x) / (x − x_i) and the normalizer
+        // d_i = N_i(x_i) = ∏_{m≠i}(x_i − x_m). The coefficient vector of
+        // N_i / d_i is column i of V⁻¹.
+        let mut quotient = Polynomial::<F>::zero();
+        let mut remainder = Polynomial::<F>::zero();
+        quotient.resize_coefficients(n).expect("quotient presize");
+        quotient.set_zero();
+        remainder.resize_coefficients(1).expect("remainder presize");
+        remainder.set_zero();
+        for (i, &xi) in self.points.iter().enumerate() {
+            linear
+                .set_coefficient(0, xi.neg())
+                .expect("linear factor buffer");
+            master
+                .div_rem_into(&linear, &mut quotient, &mut remainder)
+                .expect("exact linear factor");
+            debug_assert!(remainder.is_zero());
+            emit(i, quotient.evaluate(xi).inv(), &quotient);
         }
     }
 }

@@ -15,11 +15,10 @@ Toeplitz-structured `geometric`, arbitrary `from_points` — plus
 generators need, an exhaustive-minor `is_mds` self-check, and a `O(k²)`
 rational-Lagrange inverse with no elimination and no pivoting.
 `Vandermonde<F>` inverts by Lagrange interpolation in `O(n²)`, with the
-documented warning that Vandermonde *submatrices* need not be nonsingular, so
-a `[I | V]` generator is not MDS for every erasure pattern. A generic
-`batch_invert` (Montgomery's trick) backs them: one field inversion for a
-whole buffer, zero mapped to zero. Every formula is stated in terms of
-subtraction, so results are correct over binary and prime fields alike.
+`documented warning that Vandermonde *submatrices* need not be nonsingular, so
+a `[I | V]` generator is not MDS for every erasure pattern. Every formula is
+stated in terms of subtraction, so results are correct over binary and prime
+fields alike.
 
 `structmat` builds matrices; it does not solve general systems. Field
 arithmetic comes from [`fgf`](https://github.com/nanithefkuc/fgf), dense
@@ -35,8 +34,14 @@ The closed-form cores operate on raw element slices:
 `cauchy_inverse_coefficients_into_scratch` writes `A⁻¹` together with its
 already-fused products against additional Cauchy columns, so an erasure
 decoder can cancel known columns without materializing or multiplying by
-`A⁻¹`. `cauchy_scratch_len` gives the scratch bound; `internals` exposes the
-inverse-only core for experiments.
+`A⁻¹`. `cauchy_scratch_len` gives the scratch bound. `Cauchy::submatrix`
+selects a square or rectangular block by position, and the
+`submatrix_*_into_scratch` forms invert a scaled square selection — alone
+or fused with the row combinations or column coefficients of the matrix's
+other rows and columns — without gathering the selected points. Each inverse
+core selects its inversion strategy by field order: elementwise `inv()` at or
+below 256 elements, Montgomery batch inversion above it, so large prime
+fields pay few inversions instead of one per entry.
 
 **Early development.** Nothing here is stable.
 
@@ -65,7 +70,7 @@ structmat = { git = "https://github.com/nanithefkuc/structmat", default-features
 | Feature | Result |
 | --- | --- |
 | default (`std`) | `std` support in `fgf`, `gfm`, and `poly-ring` |
-| `internals` | exposes the unstable inverse-only core; not a compatibility promise |
+| `internals` | unstable implementation surface for experiments; not a compatibility promise |
 | `--no-default-features` | `no_std` |
 
 ## Building

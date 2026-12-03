@@ -1,0 +1,218 @@
+//! The steady-state scratch forms allocate nothing, proven by a counting
+//! global allocator: the submatrix forms read their selection through the
+//! descriptor and write only into caller-owned buffers, on the success path
+//! and on the error path alike — over the elementwise strategy (`GF(2^8)`,
+//! at or below 256 elements) and the batched strategy (`Mersenne31`, above).
+
+#![cfg(feature = "std")]
+
+#[path = "common/zero_alloc.rs"]
+mod common;
+
+use common::{TEST_LOCK, count_allocations};
+use fgf::binary::{AES, Polynomial};
+use fgf::prime::Mersenne31;
+use fgf::{Elem, FieldBuffer, FieldElem, FiniteField};
+use structmat::{
+    Cauchy, cauchy_inverse_coefficients_into_scratch, cauchy_inverse_into_scratch,
+    cauchy_row_combinations_into_scratch, cauchy_scratch_len,
+};
+
+/// GF(2^8) under the AES polynomial `0x11B`; at or below 256 elements, the
+/// elementwise strategy.
+type Gf8B = FiniteField<2, 8, Polynomial<AES>>;
+
+/// Scales the row and column multipliers of an unscaled matrix by distinct
+/// nonzero elements.
+fn scaled<F: FieldBuffer>(cauchy: Cauchy<F>) -> Cauchy<F> {
+    let scales = |len: usize, offset: u128| -> Vec<Elem<F>> {
+        (0..len as u128)
+            .map(|i| Elem::<F>::from_index(i + offset).expect("nonzero index"))
+            .collect()
+    };
+    let row_scales = scales(cauchy.rows(), 100);
+    let col_scales = scales(cauchy.cols(), 150);
+    cauchy
+        .with_scales(&row_scales, &col_scales)
+        .expect("nonzero multipliers")
+}
+
+/// The descriptor's submatrix and whole-matrix forms write their outputs
+/// without one allocation.
+fn submatrix_and_whole_forms_do_not_allocate<F: FieldBuffer>() {
+    let _guard = TEST_LOCK
+        .lock()
+        .expect("zero-allocation test lock poisoned");
+    let cauchy = scaled(Cauchy::<F>::indexed(5, 6).expect("within the field order"));
+    let base_rows = [4usize, 0, 2];
+    let base_cols = [5usize, 1, 3];
+    let extra_rows = [1usize, 2, 1];
+    let extra_cols = [0usize, 3];
+    let mut inverse = vec![Elem::<F>::ZERO; 9];
+    let mut row_weights = vec![Elem::<F>::ZERO; 9];
+    let mut col_coefficients = vec![Elem::<F>::ZERO; 6];
+    let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(3)];
+    let square = scaled(Cauchy::<F>::indexed(5, 5).expect("within the field order"));
+    let mut whole = vec![Elem::<F>::ZERO; 25];
+    let mut whole_scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(5)];
+    let mut dense_out = gfm::dense::Matrix::<F>::zeros(5, 5).expect("square matrix");
+
+    let allocations = count_allocations(|| {
+        cauchy
+            .submatrix_inverse_into_scratch(&mut inverse, &base_rows, &base_cols, &mut scratch)
+            .expect("distinct positions");
+        cauchy
+            .submatrix_row_combinations_into_scratch(
+                &mut inverse,
+                &mut row_weights,
+                &base_rows,
+                &base_cols,
+                &extra_rows,
+                &mut scratch,
+            )
+            .expect("distinct positions");
+        cauchy
+            .submatrix_column_coefficients_into_scratch(
+                &mut inverse,
+                &mut col_coefficients,
+                &base_rows,
+                &base_cols,
+                &extra_cols,
+                &mut scratch,
+            )
+            .expect("distinct positions");
+        square
+            .inverse_into_scratch(&mut whole, &mut whole_scratch)
+            .expect("valid cauchy inverts");
+        square
+            .inverse_into_matrix_scratch(&mut dense_out, &mut whole_scratch)
+            .expect("valid cauchy inverts");
+    });
+    assert_eq!(allocations, 0);
+}
+
+#[test]
+fn submatrix_and_whole_forms_do_not_allocate_on_both_strategies() {
+    submatrix_and_whole_forms_do_not_allocate::<Gf8B>();
+    submatrix_and_whole_forms_do_not_allocate::<Mersenne31>();
+}
+
+/// A repeated base position is reported without any allocation.
+fn submatrix_error_paths_do_not_allocate<F: FieldBuffer>() {
+    let _guard = TEST_LOCK
+        .lock()
+        .expect("zero-allocation test lock poisoned");
+    let cauchy = scaled(Cauchy::<F>::indexed(5, 6).expect("within the field order"));
+    let repeated = [0usize, 2, 2];
+    let mut inverse = vec![Elem::<F>::ZERO; 9];
+    let mut fused = vec![Elem::<F>::ZERO; 3];
+    let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(3)];
+    let allocations = count_allocations(|| {
+        assert!(
+            cauchy
+                .submatrix_inverse_into_scratch(&mut inverse, &repeated, &[0, 1, 2], &mut scratch)
+                .is_err()
+        );
+        assert!(
+            cauchy
+                .submatrix_row_combinations_into_scratch(
+                    &mut inverse,
+                    &mut fused,
+                    &repeated,
+                    &[0, 1, 2],
+                    &[1],
+                    &mut scratch
+                )
+                .is_err()
+        );
+        assert!(
+            cauchy
+                .submatrix_column_coefficients_into_scratch(
+                    &mut inverse,
+                    &mut fused,
+                    &[0, 1, 2],
+                    &repeated,
+                    &[1],
+                    &mut scratch
+                )
+                .is_err()
+        );
+    });
+    assert_eq!(allocations, 0);
+}
+
+#[test]
+fn submatrix_error_paths_do_not_allocate_on_both_strategies() {
+    submatrix_error_paths_do_not_allocate::<Gf8B>();
+    submatrix_error_paths_do_not_allocate::<Mersenne31>();
+}
+
+/// The slice-level cores and their collision error paths stay
+/// allocation-free over both strategies.
+fn slice_cores_do_not_allocate<F: FieldBuffer>() {
+    let _guard = TEST_LOCK
+        .lock()
+        .expect("zero-allocation test lock poisoned");
+    let point = |i: u128| Elem::<F>::from_index(i).expect("index below the order");
+    let row: Vec<Elem<F>> = (5..9).map(&point).collect();
+    let col: Vec<Elem<F>> = (9..13).map(&point).collect();
+    let extra: Vec<Elem<F>> = [point(20), point(21)].into_iter().collect();
+    let extra_rows: Vec<Elem<F>> = [point(20), point(21)].into_iter().collect();
+    let mut inverse = vec![Elem::<F>::ZERO; 16];
+    let mut fused = vec![Elem::<F>::ZERO; 8];
+    let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(4)];
+    let allocations = count_allocations(|| {
+        cauchy_inverse_into_scratch(&mut inverse, &row, &col, &mut scratch)
+            .expect("disjoint point sets");
+        cauchy_inverse_coefficients_into_scratch(
+            &mut inverse,
+            &mut fused,
+            &row,
+            &col,
+            &extra,
+            &mut scratch,
+        )
+        .expect("disjoint point sets");
+        cauchy_row_combinations_into_scratch(
+            &mut inverse,
+            &mut fused,
+            &row,
+            &col,
+            &extra_rows,
+            &mut scratch,
+        )
+        .expect("disjoint point sets");
+
+        // The collision error paths: a column point in the row set, an extra
+        // point in the row set, and an extra row in the column set, each
+        // detected before anything is written. The fused destinations of the
+        // error calls hold one extra row each.
+        cauchy_inverse_into_scratch(&mut inverse, &row, &row, &mut scratch)
+            .expect_err("identical row and column sets collide");
+        cauchy_inverse_coefficients_into_scratch(
+            &mut inverse,
+            &mut fused[..4],
+            &row,
+            &col,
+            &[point(5)],
+            &mut scratch,
+        )
+        .expect_err("an extra point in the row set collides");
+        cauchy_row_combinations_into_scratch(
+            &mut inverse,
+            &mut fused[..4],
+            &row,
+            &col,
+            &[point(9)],
+            &mut scratch,
+        )
+        .expect_err("an extra row in the column set collides");
+    });
+    assert_eq!(allocations, 0);
+}
+
+#[test]
+fn slice_cores_do_not_allocate_on_both_strategies() {
+    slice_cores_do_not_allocate::<Gf8B>();
+    slice_cores_do_not_allocate::<Mersenne31>();
+}

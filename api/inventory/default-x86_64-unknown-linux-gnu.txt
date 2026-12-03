@@ -82,6 +82,10 @@ pub fn structmat::Cauchy<F>::materialize_into(&self, &mut [fgf::field::Elem<F>])
 pub fn structmat::Cauchy<F>::row_points(&self) -> &[fgf::field::Elem<F>]
 pub fn structmat::Cauchy<F>::row_scales(&self) -> &[fgf::field::Elem<F>]
 pub fn structmat::Cauchy<F>::rows(&self) -> usize
+pub fn structmat::Cauchy<F>::submatrix(&self, &[usize], &[usize]) -> core::result::Result<Self, structmat::CollisionError>
+pub fn structmat::Cauchy<F>::submatrix_column_coefficients_into_scratch(&self, &mut [fgf::field::Elem<F>], &mut [fgf::field::Elem<F>], &[usize], &[usize], &[usize], &mut [fgf::field::Elem<F>]) -> core::result::Result<(), structmat::CollisionError>
+pub fn structmat::Cauchy<F>::submatrix_inverse_into_scratch(&self, &mut [fgf::field::Elem<F>], &[usize], &[usize], &mut [fgf::field::Elem<F>]) -> core::result::Result<(), structmat::CollisionError>
+pub fn structmat::Cauchy<F>::submatrix_row_combinations_into_scratch(&self, &mut [fgf::field::Elem<F>], &mut [fgf::field::Elem<F>], &[usize], &[usize], &[usize], &mut [fgf::field::Elem<F>]) -> core::result::Result<(), structmat::CollisionError>
 pub fn structmat::Cauchy<F>::with_scales(self, &[fgf::field::Elem<F>], &[fgf::field::Elem<F>]) -> core::result::Result<Self, structmat::ZeroScaleError>
 impl<F: fgf::field::FieldBuffer> structmat::Cauchy<F>
 pub fn structmat::Cauchy<F>::inverse_into_matrix_scratch(&self, &mut gfm::dense::matrix::Matrix<F>, &mut [fgf::field::Elem<F>]) -> core::result::Result<(), structmat::CollisionError>
