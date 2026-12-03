@@ -1,0 +1,175 @@
+# structmat
+
+> `structmat` builds structured matrices and inverts them in closed form. It
+> does not solve general systems: dense storage and the PLE elimination the
+> closed forms are checked against come from `gfm`, field arithmetic from
+> `fgf`, and the polynomial ring behind the Vandermonde inverse from
+> `poly-ring`. This crate receives point sets and returns structured matrices
+> and their closed-form inverses.
+
+## Non-negotiables
+
+1. **Closed forms only.** A structured matrix is inverted through its
+   structure, never by hosting a copy of `gfm`'s elimination. Differential
+   tests against `Ple` keep the two honest.
+2. **No `unsafe`.** Forbidden at the crate root. Vector kernels come from
+   `fgf` through `gfm`.
+3. **Three dependencies, registry-pinned.** `fgf`, `gfm`, `poly-ring` at
+   exact registry versions (`=4.2.1`, `=2.1.1`, `=2.1.0`); `fgf`'s pin is the
+   version `gfm` and `poly-ring` require, so the graph resolves one copy.
+   `poly-ring` is taken with `default-features = false`, which leaves its
+   optional `fft` feature off, so `butterfly-fft` is in no build graph. Its
+   `std` feature names `butterfly-fft?/std`, which makes `Cargo.lock` list
+   the package as never-activated lock bookkeeping; `just dep-graph` is the
+   check, not a lockfile grep.
+   Adding `butterfly-fft`, `simdispatch`, or `archmage` directly inverts or
+   crosses the stack's layering; CI fails the build.
+4. **Never re-host field arithmetic.** Call `fgf` ops directly. Do not wrap,
+   rename, or re-export them under a new name.
+5. **`inv(0) == 0` is inherited.** Never infer singularity from a division
+   result; test pivots with `is_zero()`.
+6. **The Vandermonde warning stays.** "A submatrix of a Vandermonde matrix
+   need not be nonsingular" is a documented data-loss trap, and the test
+   exhibiting a concrete singular submatrix stays with the warning.
+7. **Numbers live in `BENCHMARKS.md`.** Doc comments state the decision and
+   the mechanism and point there.
+8. **Oracles stay independent.** The closed forms are checked against `gfm`'s
+   `Ple` and naive multiply, never against themselves.
+
+## Tooling
+
+`just validate` is the pull-request gate; the shared recipe surface is
+documented once in the umbrella's root `AGENTS.md`.
+
+- **`TIERS` is empty** — this crate owns no kernels and no dispatch surface,
+  so there is nothing to re-run per backend tier; `just test-tiers` and `just
+  cover` run the host path once.
+- **`MIRI` is empty** — non-negotiable 2, no `unsafe` anywhere, so `just
+  unsafe-check` reports that and skips. `COV_IGNORE` is empty: every line
+  counts toward the 95% gate.
+- **Bench target:** `cauchy_inverse` — `just bench-save cauchy_inverse`, then
+  `just bench cauchy_inverse`. It compares the closed form against `gfm`'s
+  `Ple`; the record lives in `BENCHMARKS.md`.
+- **`just cross`** builds the `no_std` closure for
+  `aarch64-unknown-linux-gnu` and `wasm32-unknown-unknown` via
+  `just cross-target <TARGET>`, the two targets the host cannot execute;
+  CI builds the same pair. **`just dep-graph`** verifies `butterfly-fft`
+  appears in no normal build graph — `--no-default-features`, default, and
+  `--all-features` — while `just deps` checks the direct runtime dependency
+  set against the ground-rule-3 allowlist.
+- `justfile` is a byte-identical vendored copy — editing it here fails the
+  umbrella's `just drift` check. Crate-specific values and recipes go in
+  `crate.just`.
+
+## Working here
+
+- Edition 2024, MSRV 1.93 — the dependency floor: `fgf` 4.2.1, `gfm` 2.1.1,
+  and `poly-ring` 2.1.0 all require it. No toolchain pin; `just msrv`
+  selects `+1.93` from `crate.just`.
+- Features: `default = ["std"]`, forwarding `std` to `fgf`, `gfm`, and
+  `poly-ring`; `internals` exposes this crate's unstable surface (never
+  `fgf`'s — this crate does not enable it). The crate is scalar-only: no
+  `simd` feature, no kernels, no dispatch surface.
+- Subtrees are declared by a module-named file beside the directory
+  (`kernel.rs` + `kernel/`); `mod.rs` is legacy inventory, converted when a
+  directory is restructured. A module-named file or `lib.rs` holds the module
+  doc, submodule declarations, re-exports, and the subtree's shared surface
+  only — concrete implementations are submodules. Public items are re-exported
+  at the crate root.
+- Errors are hand-rolled in `src/error.rs`: small enums per failure domain,
+  struct variants carrying the offending value and the limit, manual
+  `Display`. The transitional `StructureError` implements
+  `std::error::Error` under `std`; the contract the surface is moving to is
+  per-domain error types implementing `core::error::Error`. Every fallible
+  public function documents `# Errors`. The classification table below
+  assigns each condition its class.
+- Generic code bounds on `fgf::FieldBuffer` and names elements as
+  `fgf::Elem<F>`; scalar arithmetic enters through the `fgf::FieldElem`
+  trait. `fgf` exports no field aliases, so each test and bench target
+  declares the rows it runs on (`FiniteField<2, 8, Polynomial<AES>>` and
+  the like).
+- Test placement follows visibility: in-module `#[cfg(test)]` for private
+  state, `tests/` for the public surface. Fixed-seed LCG only (`fgf`'s
+  `noise(len, seed)` shape); no `rand`, no nondeterminism. Exact values, not
+  predicates. `tests/interop.rs` holds the frozen characteristic-two wire
+  fixtures (GF(2^8) under `0x11B`, generator `0x03`); its expected bytes
+  come from an arithmetic derivation outside this crate and change only as a
+  format break.
+- Checks run through recipes, never bare `cargo`: `just validate` is the
+  pull-request gate, `just msrv` the minimum-toolchain check, and `just
+  cross` the foreign-target type-check. Run `just doctor` before assuming a
+  tool is present.
+- Benchmarks go through `criterion`; baselines are deliberately not committed.
+  Measurement hygiene: interleave base/new, take the maximum of at least three
+  runs, keep an unchanged 1.00x control.
+- Commit subjects are at most ~10 words, shaped `structmat: short verb
+  phrase`. What changed and why lives in the pull request and `CHANGELOG.md`.
+
+## Public API surface
+
+New public items follow umbrella A1–A3 and A7; no change extends an existing
+violation of the rest.
+
+The stable module set is closed for the major version: `{crate root,
+internals}`. The crate root re-exports every stable item;
+`src/internals.rs` is the feature-gated, re-export-only facade and carries no
+compatibility promise.
+
+New stable items are placed by this ordered first-match list:
+
+1. A structured matrix, its closed-form inverse or product kernel, the
+   scratch-size query for one of them, or a generic field-element operation
+   shared by several constructions goes at the crate root.
+2. A slice-level form that exists only to drive a benchmark or a downstream
+   experiment goes in `internals`.
+3. An error type for a construction or kernel condition goes at the crate
+   root.
+4. Otherwise, stop and ask the maintainer.
+
+The stable API exposes no backend facts: no tier list, threshold,
+capability boolean, or kernel name. The one size query is
+`cauchy_scratch_len`, the element count the slice-level Cauchy inverse cores
+require.
+
+## Error classification
+
+Umbrella E1–E4 decides whether a broken contract is a compile-time
+assertion, a panic, or a value. The table below is the crate's contract;
+moving a row is an API change.
+
+- **E1 — compile-time assertions.** None of this crate's checks depend on a
+  type constant alone; every condition depends on runtime data, so nothing
+  is a const assertion.
+- **E2 — type-dependent runtime construction checks.** None.
+- **E3 — consuming-operation preconditions.** These panic, naming the
+  operation and the offending operand, before any output is written:
+  - coefficient index queries: `Cauchy::coeff` and `Vandermonde::coeff`;
+  - output shapes: `Cauchy::{materialize_into, inverse_into}` and
+    `Vandermonde::{materialize_into, inverse_into}`;
+  - slice lengths and scratch size: `cauchy_inverse_coefficients_into_scratch`
+    and the `internals` inverse-only form, which reject a `col` set shorter
+    or longer than `row`, an `inverse` or `extra_coefficients` slice of the
+    wrong length, and a `scratch` shorter than `cauchy_scratch_len(k)`.
+- **E4 — recoverable, data-dependent construction outcomes.** These return
+  `Result`, and each error type implements `core::error::Error` (the
+  transitional `StructureError` implements `std::error::Error` under `std`
+  until the per-domain types carry the trait):
+  - `CapacityError` when a construction needs more distinct points than the
+    field holds;
+  - `CollisionError` when two construction points coincide, carrying the
+    position of the repeat;
+  - `ZeroScaleError` when a Cauchy row or column multiplier is zero,
+    carrying the offending index.
+
+  A multiplier slice whose length differs from its point set is a shape
+  precondition of `Cauchy::from_points_scaled`, classified E3 above.
+
+The error types above are the contract the crate's surface is being moved
+to. They are carried by `StructureError` in the meantime: `Capacity`,
+`Collision`, `ZeroRowScale`, and `ZeroColumnScale` are the four outcomes, and
+`LengthMismatch` is a `Result` variant rather than the E3 panic this table
+assigns it. `StructureError` implements `core::fmt::Display` and, under
+`std`, `std::error::Error`.
+- **Allocator.** Allocation failure is not classified: `Vec` growth aborts
+  or panics, so every allocating constructor can panic for lack of memory
+  even when its operands satisfy the table.

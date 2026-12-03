@@ -1,0 +1,64 @@
+[package]
+name = "structmat"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+description = "Displacement-structured matrices over finite fields: Cauchy, Vandermonde, closed-form inverses."
+repository = "https://github.com/nanithefkuc/structmat"
+readme = "README.md"
+homepage = "https://github.com/nanithefkuc/structmat"
+categories = ["algorithms", "mathematics", "no-std"]
+include = [
+    "/src/**",
+    "/tests/**",
+    "/benches/**",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+]
+
+[features]
+default = ["std"]
+std = ["fgf/std", "gfm/std", "poly-ring/std"]
+# structmat's own unstable surface, for benchmarks and downstream
+# experimentation. Not a compatibility promise. Distinct from fgf's
+# `internals`, which this crate deliberately does not take.
+internals = []
+
+[dependencies]
+# Field arithmetic. Registry-pinned to the exact version `gfm` and `poly-ring`
+# require, so the graph resolves one copy.
+fgf = { version = "=4.2.1", default-features = false }
+# Dense storage and the PLE decomposition the closed forms are differential-
+# tested against.
+gfm = { version = "=2.1.1", default-features = false }
+# The polynomial ring supplies the master/quotient algebra for the Vandermonde
+# inverse.
+poly-ring = { version = "=2.1.0", default-features = false }
+
+[dev-dependencies]
+# Default features pull in plotters + rayon, which this harness does not use.
+criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
+proptest = "=1.10.0"
+
+[[bench]]
+name = "cauchy_inverse"
+harness = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
+
+# Release codegen a profiler can attribute: opt-level 3 with full debug info
+# and no symbol stripping. Frame pointers come from RUSTFLAGS in `just
+# profile-perf`, since they are not a Cargo profile key.
+[profile.profiling]
+inherits = "release"
+debug = "full"
+strip = "none"
