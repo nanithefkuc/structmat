@@ -90,7 +90,7 @@ fn indexed_inverse_is_frozen() {
         [0x6B, 0xBB, 0x01, 0x19, 0xCF, 0x14, 0x6C, 0x6C, 0x12]
     );
 
-    // `X = {0..4}`, `Y = {4..8}`: the inverse is a symmetric Toeplitz-like
+    // `X = {0..4}`, `Y = {4..8}`: the inverse is a symmetric dyadic
     // pattern, `0x63` on the diagonal and `0x31` on the anti-diagonal.
     let cauchy = Cauchy::<Gf8B>::indexed(4, 4).unwrap();
     assert_eq!(

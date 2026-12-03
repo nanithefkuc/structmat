@@ -128,6 +128,18 @@ the umbrella's residue classes.
 - `tests/zero_alloc.rs` proves the scratch forms — the slice-level cores,
   the whole-matrix forms, and the submatrix forms on their success and error
   paths — allocate nothing, through that counting allocator.
+- `tests/fields.rs` checks both matrices against definitions written out
+  in the test — raw entries `r_i · s_j / (x_i − y_j)` and `x_i^j`, the naive
+  product as the two-sided-inverse oracle, `Ple::inverse` as the elimination
+  oracle — over the AES, Normal, and Cantor bases, the GF(2^16), GF(2^32),
+  and GF(2^64) towers, `Mersenne31`, `Goldilocks`, a 16-byte component
+  extension over Goldilocks, and the byte-less Fan-Paar GF(2^2) and GF(2^4)
+  rows that reach the `F: Field` forms alone. GF(4), GF(5), GF(7), and
+  GF(8) are enumerated exhaustively.
+- `tests/properties.rs` holds the `proptest` algebraic invariants — the
+  two-sided inverses, the diagonal conjugation of a scaled inverse, and the
+  defining equations of the fused forms — over GF(2^8) (elementwise
+  strategy) and `Mersenne31` (batched strategy).
 - Checks run through recipes, never bare `cargo`: `just validate` is the
   pull-request gate, `just msrv` the minimum-toolchain check, and `just
   cross` the foreign-target type-check. Run `just doctor` before assuming a

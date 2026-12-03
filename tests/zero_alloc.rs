@@ -38,7 +38,8 @@ fn scaled<F: FieldBuffer>(cauchy: Cauchy<F>) -> Cauchy<F> {
 }
 
 /// The descriptor's submatrix and whole-matrix forms write their outputs
-/// without one allocation.
+/// without one allocation, including across varying selections and sizes
+/// served by one scratch buffer.
 fn submatrix_and_whole_forms_do_not_allocate<F: FieldBuffer>() {
     let _guard = TEST_LOCK
         .lock()
@@ -56,8 +57,48 @@ fn submatrix_and_whole_forms_do_not_allocate<F: FieldBuffer>() {
     let mut whole = vec![Elem::<F>::ZERO; 25];
     let mut whole_scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(5)];
     let mut dense_out = gfm::dense::Matrix::<F>::zeros(5, 5).expect("square matrix");
+    // Selections of sizes 1, 2, and 3 with different row and column index
+    // subsets, all served by the one scratch buffer above; the destinations
+    // are sliced off the buffers the later whole-selection calls rewrite.
+    type Selection = (
+        &'static [usize],
+        &'static [usize],
+        &'static [usize],
+        &'static [usize],
+    );
+    let selections: &[Selection] = &[
+        (&[3], &[0], &[4], &[2]),
+        (&[1, 4], &[5, 2], &[0], &[3, 1]),
+        (&[0, 2, 4], &[1, 3, 5], &[2, 2], &[0, 4]),
+    ];
 
     let allocations = count_allocations(|| {
+        for &(rows, cols, extra_rows, extra_cols) in selections {
+            let k = rows.len();
+            cauchy
+                .submatrix_inverse_into_scratch(&mut inverse[..k * k], rows, cols, &mut scratch)
+                .expect("distinct positions");
+            cauchy
+                .submatrix_row_combinations_into_scratch(
+                    &mut inverse[..k * k],
+                    &mut row_weights[..extra_rows.len() * k],
+                    rows,
+                    cols,
+                    extra_rows,
+                    &mut scratch,
+                )
+                .expect("distinct positions");
+            cauchy
+                .submatrix_column_coefficients_into_scratch(
+                    &mut inverse[..k * k],
+                    &mut col_coefficients[..extra_cols.len() * k],
+                    rows,
+                    cols,
+                    extra_cols,
+                    &mut scratch,
+                )
+                .expect("distinct positions");
+        }
         cauchy
             .submatrix_inverse_into_scratch(&mut inverse, &base_rows, &base_cols, &mut scratch)
             .expect("distinct positions");
