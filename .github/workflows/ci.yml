@@ -39,6 +39,16 @@ jobs:
           tool: just
       - run: just cross-target ${{ matrix.target }}
 
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-09-30 --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-public-api@0.52.0
+      - run: just api
+
   msrv:
     runs-on: ubuntu-latest
     steps:

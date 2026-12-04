@@ -1,84 +1,128 @@
-//! Error types, one small enum per failure domain.
+//! Condition-specific construction errors.
 //!
-//! Hand-rolled, matching the rest of the stack. Struct-variant fields carry
-//! both the offending value and the limit it violated, so a caller can
-//! report or recover without re-running the check.
+//! One small type per failure condition. Fields carry the offending positions
+//! and limits, so a caller can report or recover without re-running the
+//! check. Every type implements [`core::error::Error`] unconditionally, in
+//! `no_std` and `std` builds alike.
 
 use core::fmt;
 
-/// A structured-matrix construction is impossible as posed.
+/// Which point set of a construction a condition names.
 ///
-/// Constructions validate their point sets before allocating, so receiving
-/// this error guarantees no matrix was built.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum StructureError {
-    /// A construction asked for more distinct points than the field holds:
-    /// `requested` points over a field of `order` elements.
-    Capacity {
-        /// Number of distinct field points the construction needs.
-        requested: usize,
-        /// The field's element count.
-        order: u128,
-    },
-    /// Two construction points coincide — a repeated evaluation point, or
-    /// overlapping Cauchy index sets `X ∩ Y ≠ ∅` — which makes the
-    /// construction singular or undefined.
-    Collision {
-        /// The raw byte value of the point that recurred.
-        value: u64,
-    },
-    /// A construction received two slices that were required to have the same
-    /// length — a Cauchy multiplier vector and its point set — with different
-    /// lengths.
-    LengthMismatch {
-        /// The length the point set fixes.
-        expected: usize,
-        /// The length the multiplier slice actually had.
-        found: usize,
-    },
-    /// A Cauchy row multiplier is zero. A zero multiplier makes its whole row
-    /// identically zero, so the matrix cannot be MDS.
-    ZeroRowScale {
-        /// The index of the offending row multiplier.
-        index: usize,
-    },
-    /// A Cauchy column multiplier is zero. A zero multiplier makes its whole
-    /// column identically zero, so the matrix cannot be MDS.
-    ZeroColumnScale {
-        /// The index of the offending column multiplier.
-        index: usize,
-    },
+/// `Row` is the Cauchy row set `X` and `Col` the Cauchy column set `Y`.
+/// `Point` names the evaluation points of a Vandermonde matrix and the extra
+/// points supplied beside a square Cauchy core: extra columns for the fused
+/// inverse, extra rows for the row combinations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollisionAxis {
+    /// The Cauchy row index set `X`.
+    Row,
+    /// The Cauchy column index set `Y`.
+    Col,
+    /// The Vandermonde evaluation points, or the extra points supplied
+    /// beside a square Cauchy core.
+    Point,
 }
 
-impl fmt::Display for StructureError {
+impl fmt::Display for CollisionAxis {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::Capacity { requested, order } => write!(
-                f,
-                "structured matrix needs {requested} distinct points over a field of {order}"
-            ),
-            Self::Collision { value } => {
-                write!(
-                    f,
-                    "structured-matrix point {value:#x} is repeated or not disjoint"
-                )
-            }
-            Self::LengthMismatch { expected, found } => {
-                write!(
-                    f,
-                    "structured-matrix slice has {found} entries where {expected} were required"
-                )
-            }
-            Self::ZeroRowScale { index } => {
-                write!(f, "cauchy row scale at index {index} is zero")
-            }
-            Self::ZeroColumnScale { index } => {
-                write!(f, "cauchy column scale at index {index} is zero")
-            }
-        }
+        f.write_str(match self {
+            Self::Row => "row",
+            Self::Col => "column",
+            Self::Point => "point",
+        })
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for StructureError {}
+/// Two construction points coincide — a repeated evaluation point, or
+/// overlapping Cauchy index sets `X ∩ Y ≠ ∅`, which makes the construction
+/// singular or undefined.
+///
+/// The axes and indices name both colliding positions: `first_*` is the
+/// earlier point in the scan order (row set, then column set, then the extra
+/// points), `second_*` the later one. No encoded point value is carried; a
+/// caller wanting the value reads it from its own slices at the two indices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollisionError {
+    /// Axis of the first colliding point.
+    pub first_axis: CollisionAxis,
+    /// Index, within the axis' set, of the first colliding point.
+    pub first_index: usize,
+    /// Axis of the second colliding point.
+    pub second_axis: CollisionAxis,
+    /// Index, within the axis' set, of the second colliding point.
+    pub second_index: usize,
+}
+
+impl fmt::Display for CollisionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "structured-matrix points coincide: {} index {} and {} index {}",
+            self.first_axis, self.first_index, self.second_axis, self.second_index
+        )
+    }
+}
+
+impl core::error::Error for CollisionError {}
+
+/// A construction asked for more distinct points than the field holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapacityError {
+    /// Number of distinct field points the construction needs.
+    pub requested: usize,
+    /// The field's element count.
+    pub order: u128,
+}
+
+impl fmt::Display for CapacityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "structured-matrix construction needs {} distinct points over a field of {} elements",
+            self.requested, self.order
+        )
+    }
+}
+
+impl core::error::Error for CapacityError {}
+
+/// Which Cauchy multiplier vector a zero-scale condition names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleAxis {
+    /// The row multipliers `r_i`.
+    Row,
+    /// The column multipliers `s_j`.
+    Col,
+}
+
+impl fmt::Display for ScaleAxis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Row => "row",
+            Self::Col => "column",
+        })
+    }
+}
+
+/// A Cauchy row or column multiplier is zero. A zero multiplier makes its
+/// whole row or column identically zero, so the matrix cannot be MDS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZeroScaleError {
+    /// Which multiplier vector holds the zero.
+    pub axis: ScaleAxis,
+    /// The index of the offending multiplier.
+    pub index: usize,
+}
+
+impl fmt::Display for ZeroScaleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cauchy {} scale at index {} is zero",
+            self.axis, self.index
+        )
+    }
+}
+
+impl core::error::Error for ZeroScaleError {}

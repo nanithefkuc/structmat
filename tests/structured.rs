@@ -1,23 +1,25 @@
-//! Structured matrices against their acceptance: batch inversion versus
-//! elementwise `inv` on every field (zero included), Cauchy round-trips and
-//! the closed form against `Ple::inverse` under both index-set policies,
-//! `is_mds` by exhaustive minors, and the Vandermonde singular-submatrix trap.
+//! Structured matrices against their acceptance: Cauchy round-trips and the
+//! closed forms against `Ple::inverse` under both index-set policies, the
+//! fused extra-column and extra-row orientations, condition-specific errors,
+//! and the Vandermonde singular-submatrix trap.
 
 #![allow(clippy::needless_range_loop)]
 
 mod common;
 
 use common::noise;
+
 use fgf::binary::{
     AES, FanPaar8 as FanPaar8Spec, FanPaar16 as FanPaar16Spec, FanPaar32 as FanPaar32Spec,
     FanPaar64 as FanPaar64Spec, Polynomial, Rijndael16, Rijndael32, Rijndael64,
 };
 use fgf::extension::Extension;
 use fgf::prime::{Goldilocks, Mersenne31};
-use fgf::{Elem, FieldBuffer, FieldElem, FiniteField};
+use fgf::{Elem, Field, FieldBuffer, FieldElem, FiniteField};
 use gfm::dense::{Matrix, Ple};
 use structmat::{
-    Cauchy, StructureError, Vandermonde, batch_invert, cauchy_inverse_coefficients_into_scratch,
+    CapacityError, Cauchy, CollisionAxis, CollisionError, ScaleAxis, Vandermonde, ZeroScaleError,
+    cauchy_inverse_coefficients_into_scratch, cauchy_row_combinations_into_scratch,
     cauchy_scratch_len,
 };
 
@@ -42,20 +44,6 @@ type FanPaar64 = FiniteField<2, 64, Extension<FanPaar64Spec, 2>>;
 fn elem<F: FieldBuffer>(i: u64) -> Elem<F> {
     let bytes = i.to_le_bytes();
     F::decode(&bytes[..F::BYTES])
-}
-
-/// `n` elements read from deterministic noise, with a few forced to zero so
-/// the zero path is exercised.
-fn elems<F: FieldBuffer>(n: usize, seed: u64) -> Vec<Elem<F>> {
-    let bytes = noise(n * F::BYTES, seed);
-    let mut v: Vec<Elem<F>> = (0..n)
-        .map(|i| F::decode(&bytes[i * F::BYTES..(i + 1) * F::BYTES]))
-        .collect();
-    // Force a scatter of zeros.
-    for i in (0..n).step_by(5) {
-        v[i] = Elem::<F>::ZERO;
-    }
-    v
 }
 
 /// Naive matrix product over `F`, returned as rows of elements.
@@ -89,42 +77,10 @@ fn assert_identity<F: FieldBuffer>(m: &[Vec<Elem<F>>], n: usize) {
     }
 }
 
-fn check_batch_invert<F: FieldBuffer>(seed: u64) {
-    for n in [0usize, 1, 2, 7, 16, 33, 64] {
-        let values = elems::<F>(n, seed ^ (n as u64));
-        let mut got = values.clone();
-        batch_invert::<F>(&mut got);
-        for (i, (&v, &g)) in values.iter().zip(&got).enumerate() {
-            assert_eq!(g, v.inv(), "batch_invert[{i}] disagrees with inv() (n={n})");
-        }
-    }
-}
-
-#[test]
-fn batch_invert_matches_elementwise_every_field() {
-    check_batch_invert::<Gf8B>(0x1000);
-    check_batch_invert::<Gf16>(0x2000);
-    check_batch_invert::<Gf32>(0x3000);
-    check_batch_invert::<Gf64>(0x4000);
-    check_batch_invert::<FanPaar8>(0x5000);
-    check_batch_invert::<FanPaar16>(0x6000);
-    check_batch_invert::<FanPaar32>(0x7000);
-    check_batch_invert::<FanPaar64>(0x8000);
-}
-
-#[test]
-fn batch_invert_handles_the_zero_element() {
-    // inv(0) == 0 (I3): a zero in the buffer must not collapse the product.
-    let mut v = [
-        Gf8B::decode(&[0]),
-        Gf8B::decode(&[5]),
-        Gf8B::decode(&[0]),
-        Gf8B::decode(&[9]),
-    ];
-    let expect: Vec<_> = v.iter().map(|e| e.inv()).collect();
-    batch_invert::<Gf8B>(&mut v);
-    assert_eq!(v.to_vec(), expect);
-    assert_eq!(v[0], Elem::<Gf8B>::ZERO);
+/// A fresh scratch buffer holding exactly `cauchy_scratch_len(k)` elements,
+/// the bound of every inverse form.
+fn cauchy_scratch<F: FieldBuffer>(k: usize) -> Vec<Elem<F>> {
+    vec![Elem::<F>::ZERO; cauchy_scratch_len(k)]
 }
 
 /// Materializes a square Cauchy, checks `C·C⁻¹ == I` by independent multiply,
@@ -133,9 +89,11 @@ fn check_cauchy_square<F: FieldBuffer>(cauchy: &Cauchy<F>) {
     let k = cauchy.rows();
     assert_eq!(cauchy.cols(), k);
     let mut c = Matrix::<F>::zeros(k, k).unwrap();
-    cauchy.materialize_into(&mut c);
+    cauchy.materialize_into_matrix(&mut c);
     let mut cinv = Matrix::<F>::zeros(k, k).unwrap();
-    cauchy.inverse_into(&mut cinv);
+    cauchy
+        .inverse_into_matrix_scratch(&mut cinv, &mut cauchy_scratch::<F>(k))
+        .expect("valid cauchy inverts");
     assert_identity::<F>(&naive_mul(&c, &cinv), k);
     assert_identity::<F>(&naive_mul(&cinv, &c), k);
 
@@ -178,6 +136,49 @@ fn cauchy_inverse_wider_fields() {
         check_cauchy_square(&Cauchy::<Gf16>::indexed(k, k).unwrap());
         check_cauchy_square(&Cauchy::<Gf32>::indexed(k, k).unwrap());
     }
+    for k in [1usize, 2, 8, 32] {
+        check_cauchy_square(&Cauchy::<Gf64>::indexed(k, k).unwrap());
+        check_cauchy_square(&Cauchy::<FanPaar8>::indexed(k, k).unwrap());
+        check_cauchy_square(&Cauchy::<FanPaar16>::indexed(k, k).unwrap());
+        check_cauchy_square(&Cauchy::<FanPaar32>::indexed(k, k).unwrap());
+        check_cauchy_square(&Cauchy::<FanPaar64>::indexed(k, k).unwrap());
+    }
+}
+
+/// Scaled Cauchy with deterministic-noise multipliers over a degree-two
+/// tower field: the multipliers come from the fixed-seed LCG, forced nonzero
+/// with `| 1`, so the round-trip covers multiplier values beyond the small
+/// fixed examples.
+#[test]
+fn cauchy_scaled_noise_scales_round_trip() {
+    let k = 8usize;
+    let row: Vec<_> = (0..k as u64).map(elem::<Gf16>).collect();
+    let col: Vec<_> = (k as u64..2 * k as u64).map(elem::<Gf16>).collect();
+    let row_scales: Vec<_> = noise(k, 0x21)
+        .iter()
+        .map(|&b| elem::<Gf16>(u64::from(b) | 1))
+        .collect();
+    let col_scales: Vec<_> = noise(k, 0x22)
+        .iter()
+        .map(|&b| elem::<Gf16>(u64::from(b) | 1))
+        .collect();
+    let scaled = Cauchy::<Gf16>::from_points(&row, &col)
+        .unwrap()
+        .with_scales(&row_scales, &col_scales)
+        .unwrap();
+    check_cauchy_square(&scaled);
+    for i in 0..scaled.rows() {
+        for j in 0..scaled.cols() {
+            let want = row_scales[i]
+                .mul(col_scales[j])
+                .mul(row[i].sub(col[j]).inv());
+            assert_eq!(
+                scaled.coefficient(i, j),
+                want,
+                "scaled coefficient ({i},{j})"
+            );
+        }
+    }
 }
 
 #[test]
@@ -195,6 +196,43 @@ fn cauchy_from_points_arbitrary() {
     check_cauchy_square(&cauchy);
 }
 
+/// The empty construction is trivially invertible: every slice-level core
+/// accepts `k == 0` and writes nothing.
+#[test]
+fn cauchy_empty_is_trivially_invertible() {
+    let cauchy = Cauchy::<Gf8B>::from_points(&[], &[]).unwrap();
+    assert_eq!((cauchy.rows(), cauchy.cols()), (0, 0));
+    let mut inverse: [Elem<Gf8B>; 0] = [];
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; cauchy_scratch_len(0)];
+    cauchy
+        .inverse_into_scratch(&mut inverse, &mut scratch)
+        .expect("empty construction is valid");
+    cauchy
+        .inverse_into_matrix_scratch(&mut Matrix::<Gf8B>::zeros(0, 0).unwrap(), &mut scratch)
+        .expect("empty construction is valid");
+    let mut inverse: [Elem<Gf8B>; 0] = [];
+    let mut fused: [Elem<Gf8B>; 0] = [];
+    cauchy_inverse_coefficients_into_scratch::<Gf8B>(
+        &mut inverse,
+        &mut fused,
+        &[],
+        &[],
+        &[],
+        &mut scratch,
+    )
+    .expect("empty construction is valid");
+    let mut combinations: [Elem<Gf8B>; 0] = [];
+    cauchy_row_combinations_into_scratch::<Gf8B>(
+        &mut inverse,
+        &mut combinations,
+        &[],
+        &[],
+        &[],
+        &mut scratch,
+    )
+    .expect("empty construction is valid");
+}
+
 /// The wire convention for binary fields: a coefficient is exactly
 /// `(x_i + y_j)⁻¹`, because subtraction is addition there. Char-2 consumers
 /// read these bytes; a refactor that changed the output would be a format
@@ -207,7 +245,7 @@ fn cauchy_binary_coefficients_pin_char2_convention() {
     for i in 0..cauchy.rows() {
         for j in 0..cauchy.cols() {
             assert_eq!(
-                cauchy.coeff(i, j),
+                cauchy.coefficient(i, j),
                 row[i].add(col[j]).inv(),
                 "coefficient ({i},{j}) must be (x_i + y_j)⁻¹ over GF(2^8)"
             );
@@ -265,8 +303,8 @@ fn cauchy_fused_extra_coefficients_prime_fields() {
         &col,
         &extra,
         &mut scratch,
-    );
-
+    )
+    .expect("valid point sets");
     for (z_pos, &z) in extra.iter().enumerate() {
         for inverse_row in 0..k {
             let expected = (0..k).fold(Elem::<Mersenne31>::ZERO, |acc, i| {
@@ -282,148 +320,15 @@ fn cauchy_fused_extra_coefficients_prime_fields() {
                 "subtraction form must differ from the characteristic-two form"
             );
         }
-    }
-}
-
-/// Builds a scaled Cauchy from raw integer encodings, runs the square checks
-/// of [`check_cauchy_square`] (independent-multiply identity and the
-/// `Ple::inverse` differential), and pins the coefficient formula
-/// `r_i · s_j / (x_i − y_j)` entry for entry.
-fn check_scaled_cauchy<F: FieldBuffer>(row: &[u64], col: &[u64], rs: &[u64], cs: &[u64]) {
-    let row: Vec<_> = row.iter().map(|&i| elem::<F>(i)).collect();
-    let col: Vec<_> = col.iter().map(|&i| elem::<F>(i)).collect();
-    let row_scales: Vec<_> = rs.iter().map(|&i| elem::<F>(i)).collect();
-    let col_scales: Vec<_> = cs.iter().map(|&i| elem::<F>(i)).collect();
-    let scaled =
-        Cauchy::<F>::from_points_scaled(&row, &col, &row_scales, &col_scales).expect("valid");
-    check_cauchy_square(&scaled);
-    for i in 0..scaled.rows() {
-        for j in 0..scaled.cols() {
-            let want = row_scales[i]
-                .mul(col_scales[j])
-                .mul(row[i].sub(col[j]).inv());
-            assert_eq!(
-                scaled.coeff(i, j),
-                want,
-                "scaled coefficient ({i},{j}) must be r_i · s_j / (x_i − y_j)"
-            );
+        // The defining property against raw entries alone:
+        // `A · w = c(z)`, with `A[r][i] = 1 / (x_r − y_i)` written out.
+        for r in 0..k {
+            let solved = (0..k).fold(Elem::<Mersenne31>::ZERO, |acc, i| {
+                acc.add(row[r].sub(col[i]).inv().mul(fused[z_pos * k + i]))
+            });
+            assert_eq!(solved, row[r].sub(z).inv(), "A · w = c(z)");
         }
     }
-}
-
-/// Scaled Cauchy: multipliers are diagonal factors, so the scaled matrix
-/// round-trips over a binary and two prime fields, each checked against
-/// `Ple::inverse` through [`check_cauchy_square`].
-#[test]
-fn cauchy_scaled_round_trips() {
-    let row: Vec<_> = [1u64, 7, 42].iter().map(|&i| elem::<Gf8B>(i)).collect();
-    let col: Vec<_> = [3u64, 9, 100].iter().map(|&i| elem::<Gf8B>(i)).collect();
-    let row_scales: Vec<_> = [2u64, 3, 5].iter().map(|&i| elem::<Gf8B>(i)).collect();
-    let col_scales: Vec<_> = [11u64, 13, 17].iter().map(|&i| elem::<Gf8B>(i)).collect();
-    let scaled = Cauchy::<Gf8B>::from_points_scaled(&row, &col, &row_scales, &col_scales).unwrap();
-    check_cauchy_square(&scaled);
-    for i in 0..scaled.rows() {
-        for j in 0..scaled.cols() {
-            let want = row_scales[i]
-                .mul(col_scales[j])
-                .mul(row[i].sub(col[j]).inv());
-            assert_eq!(scaled.coeff(i, j), want, "scaled coefficient ({i},{j})");
-        }
-    }
-
-    check_scaled_cauchy::<Mersenne31>(
-        &[5, 70_000, 123],
-        &[9, 654_321, 7],
-        &[2, 3, 5],
-        &[11, 13, 17],
-    );
-    check_scaled_cauchy::<Goldilocks>(
-        &[12, 34, 56],
-        &[78, 90, 1_000_003],
-        &[7, 11, 13],
-        &[17, 19, 23],
-    );
-}
-
-/// Scaled construction rejects multiplier slices that do not match their
-/// point sets, and zero multipliers, with the specific variant.
-#[test]
-fn cauchy_scaled_rejects_bad_scales() {
-    let row: Vec<_> = [1u64, 2, 3].iter().map(|&i| elem::<Gf8B>(i)).collect();
-    let col: Vec<_> = [4u64, 5].iter().map(|&i| elem::<Gf8B>(i)).collect();
-    let two: Vec<_> = [elem::<Gf8B>(2), elem::<Gf8B>(2), elem::<Gf8B>(2)].to_vec();
-    let col_two: Vec<_> = [elem::<Gf8B>(2), elem::<Gf8B>(2)].to_vec();
-    let zero = elem::<Gf8B>(0);
-
-    // Row-multiplier length mismatch: 3 points, 2 multipliers.
-    assert_eq!(
-        Cauchy::<Gf8B>::from_points_scaled(&row, &col, &two[..2], &col_two).unwrap_err(),
-        StructureError::LengthMismatch {
-            expected: 3,
-            found: 2
-        }
-    );
-    // Column-multiplier length mismatch: 2 points, 3 multipliers.
-    let col_three: Vec<_> = [elem::<Gf8B>(2), elem::<Gf8B>(2), elem::<Gf8B>(2)].to_vec();
-    assert_eq!(
-        Cauchy::<Gf8B>::from_points_scaled(&row, &col, &two, &col_three).unwrap_err(),
-        StructureError::LengthMismatch {
-            expected: 2,
-            found: 3
-        }
-    );
-    // Zero row multiplier at index 1.
-    let bad_row: Vec<_> = [two[0], zero, two[2]].to_vec();
-    assert_eq!(
-        Cauchy::<Gf8B>::from_points_scaled(&row, &col, &bad_row, &col_two).unwrap_err(),
-        StructureError::ZeroRowScale { index: 1 }
-    );
-    // Zero column multiplier at index 0.
-    let bad_col: Vec<_> = [zero, two[0]].to_vec();
-    assert_eq!(
-        Cauchy::<Gf8B>::from_points_scaled(&row, &col, &two, &bad_col).unwrap_err(),
-        StructureError::ZeroColumnScale { index: 0 }
-    );
-
-    // The Display strings name the offense.
-    let mismatch = StructureError::LengthMismatch {
-        expected: 3,
-        found: 2,
-    };
-    assert!(
-        mismatch
-            .to_string()
-            .contains("2 entries where 3 were required"),
-        "length mismatch message: {mismatch}"
-    );
-    let zero_row = StructureError::ZeroRowScale { index: 1 };
-    assert!(
-        zero_row.to_string().contains("row scale at index 1"),
-        "zero row scale message: {zero_row}"
-    );
-    let zero_col = StructureError::ZeroColumnScale { index: 0 };
-    assert!(
-        zero_col.to_string().contains("column scale at index 0"),
-        "zero column scale message: {zero_col}"
-    );
-}
-
-/// The unscaled constructors carry every multiplier at one, so they are the
-/// plain Cauchy matrix.
-#[test]
-fn cauchy_unscaled_constructors_carry_unit_scales() {
-    let indexed = Cauchy::<Gf8B>::indexed(3, 4).unwrap();
-    assert!(indexed.row_scales().iter().all(|s| s.is_one()));
-    assert!(indexed.col_scales().iter().all(|s| s.is_one()));
-    let g = Elem::<Gf8B>::GENERATOR;
-    let geometric = Cauchy::<Gf8B>::geometric(2, 2, g).unwrap();
-    assert!(geometric.row_scales().iter().all(|s| s.is_one()));
-    assert!(geometric.col_scales().iter().all(|s| s.is_one()));
-    let from_points =
-        Cauchy::<Gf8B>::from_points(&[elem::<Gf8B>(1), elem::<Gf8B>(2)], &[elem::<Gf8B>(3)])
-            .unwrap();
-    assert_eq!(from_points.row_scales(), &[Elem::<Gf8B>::ONE; 2]);
-    assert_eq!(from_points.col_scales(), &[Elem::<Gf8B>::ONE]);
 }
 
 #[test]
@@ -442,7 +347,8 @@ fn cauchy_fused_extra_coefficients_match_multiply() {
         &col,
         &extra,
         &mut scratch,
-    );
+    )
+    .expect("valid point sets");
 
     for (z_pos, &z) in extra.iter().enumerate() {
         for inverse_row in 0..k {
@@ -452,27 +358,274 @@ fn cauchy_fused_extra_coefficients_match_multiply() {
             assert_eq!(fused[z_pos * k + inverse_row], expected);
         }
     }
+    // The defining property against raw entries alone: `A · w = c(z)`.
+    for (z_pos, z) in extra.iter().enumerate() {
+        for r in 0..k {
+            let solved = (0..k).fold(Elem::<Gf8B>::ZERO, |acc, i| {
+                acc.add(row[r].sub(col[i]).inv().mul(fused[z_pos * k + i]))
+            });
+            assert_eq!(solved, row[r].sub(*z).inv(), "A · w = c(z)");
+        }
+    }
+}
+
+/// The row-combination orientation: each extra row point's coefficients
+/// `w = C[z, J] · A⁻¹` must reconstruct the extended row
+/// `C[z, J] = Σ_i w_i · C[I, J]'s row i`, over a binary and a prime field
+/// alike. A point of the row set itself yields its unit vector.
+#[test]
+fn cauchy_row_combinations_match_multiply() {
+    fn check<F: FieldBuffer>(row: &[Elem<F>], col: &[Elem<F>], extra_rows: &[Elem<F>]) {
+        let k = row.len();
+        let mut inverse = vec![Elem::<F>::ZERO; k * k];
+        let mut combinations = vec![Elem::<F>::ZERO; extra_rows.len() * k];
+        let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(k)];
+        cauchy_row_combinations_into_scratch::<F>(
+            &mut inverse,
+            &mut combinations,
+            row,
+            col,
+            extra_rows,
+            &mut scratch,
+        )
+        .expect("valid point sets");
+
+        // Each coefficient row must reconstruct the extended row from the
+        // raw Cauchy entries.
+        for (p, &z) in extra_rows.iter().enumerate() {
+            for j in 0..k {
+                let reconstructed = (0..k).fold(Elem::<F>::ZERO, |acc, i| {
+                    acc.add(combinations[p * k + i].mul(row[i].sub(col[j]).inv()))
+                });
+                assert_eq!(
+                    reconstructed,
+                    z.sub(col[j]).inv(),
+                    "row combination {p} must reconstruct C[z, {j}]"
+                );
+            }
+        }
+    }
+
+    check::<Gf8B>(
+        &[elem(1), elem(7), elem(42)],
+        &[elem(3), elem(9), elem(100)],
+        &[elem(17), elem(33)],
+    );
+    // A point of the row set: the combination must be its unit vector.
+    check::<Gf8B>(
+        &[elem(1), elem(7), elem(42)],
+        &[elem(3), elem(9), elem(100)],
+        &[elem(1)],
+    );
+    // Over a prime field, where `+` and `−` differ.
+    check::<Mersenne31>(
+        &[elem(5), elem(70_000), elem(123)],
+        &[elem(9), elem(654_321), elem(7)],
+        &[elem(17), elem(2_147_483_646), elem(70_000)],
+    );
+}
+
+/// The row-combination unit-vector case, pinned exactly: `z = row[0]` yields
+/// one in the base-row-0 slot and zero elsewhere.
+#[test]
+fn cauchy_row_combinations_of_a_row_point_is_its_unit_vector() {
+    let row: Vec<_> = [1u64, 7, 42].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let col: Vec<_> = [3u64, 9, 100].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let k = row.len();
+    let mut inverse = vec![Elem::<Gf8B>::ZERO; k * k];
+    let mut combinations = vec![Elem::<Gf8B>::ZERO; k];
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; cauchy_scratch_len(k)];
+    cauchy_row_combinations_into_scratch::<Gf8B>(
+        &mut inverse,
+        &mut combinations,
+        &row,
+        &col,
+        &[row[0]],
+        &mut scratch,
+    )
+    .expect("a row point is disjoint from the column set");
+    assert_eq!(combinations[0], Elem::<Gf8B>::ONE);
+    assert!(combinations[1..].iter().all(|v| v.is_zero()));
+}
+
+/// The slice-level cores validate the square core through the already-
+/// computed Lagrange denominators: every colliding kind — row against
+/// column, repeat within a set — is reported positionally, and nothing is
+/// written. The cases run on a field at or below 256 elements and on one
+/// above it, so both inversion strategies report the same pairs.
+#[test]
+fn slice_cores_reject_colliding_core_points() {
+    fn check<F: FieldBuffer>() {
+        let sentinel = elem::<F>(0x5A);
+        let cases: &[(&[u64], &[u64], CollisionError)] = &[
+            (
+                &[1, 2],
+                &[2, 3],
+                CollisionError {
+                    first_axis: CollisionAxis::Row,
+                    first_index: 1,
+                    second_axis: CollisionAxis::Col,
+                    second_index: 0,
+                },
+            ),
+            (
+                &[5, 5],
+                &[1, 2],
+                CollisionError {
+                    first_axis: CollisionAxis::Row,
+                    first_index: 0,
+                    second_axis: CollisionAxis::Row,
+                    second_index: 1,
+                },
+            ),
+            (
+                &[1, 7],
+                &[2, 1],
+                CollisionError {
+                    first_axis: CollisionAxis::Row,
+                    first_index: 0,
+                    second_axis: CollisionAxis::Col,
+                    second_index: 1,
+                },
+            ),
+            (
+                &[1, 7],
+                &[3, 3],
+                CollisionError {
+                    first_axis: CollisionAxis::Col,
+                    first_index: 0,
+                    second_axis: CollisionAxis::Col,
+                    second_index: 1,
+                },
+            ),
+        ];
+        for &(row, col, want) in cases {
+            let row: Vec<_> = row.iter().map(|&i| elem::<F>(i)).collect();
+            let col: Vec<_> = col.iter().map(|&i| elem::<F>(i)).collect();
+            let k = row.len();
+            let mut inverse = vec![sentinel; k * k];
+            let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(k)];
+            assert_eq!(
+                structmat::cauchy_inverse_into_scratch(&mut inverse, &row, &col, &mut scratch)
+                    .unwrap_err(),
+                want,
+                "row {row:?}, col {col:?}"
+            );
+            assert!(
+                inverse.iter().all(|&v| v == sentinel),
+                "nothing may be written"
+            );
+        }
+    }
+    check::<Gf8B>();
+    check::<Mersenne31>();
+}
+
+/// An extra row point landing in the column set is a collision; the error
+/// names the column and the extra point, and no output is written.
+#[test]
+fn cauchy_row_combinations_reject_column_point_without_writing() {
+    let row: Vec<_> = [1u64, 7, 42].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let col: Vec<_> = [3u64, 9, 100].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let k = row.len();
+    let sentinel = elem::<Gf8B>(0x5A);
+    let mut inverse = vec![sentinel; k * k];
+    let mut combinations = vec![sentinel; k];
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; cauchy_scratch_len(k)];
+    assert_eq!(
+        cauchy_row_combinations_into_scratch(
+            &mut inverse,
+            &mut combinations,
+            &row,
+            &col,
+            &[elem::<Gf8B>(9)],
+            &mut scratch
+        )
+        .unwrap_err(),
+        CollisionError {
+            first_axis: CollisionAxis::Col,
+            first_index: 1,
+            second_axis: CollisionAxis::Point,
+            second_index: 0,
+        }
+    );
+    assert!(inverse.iter().all(|&v| v == sentinel));
+    assert!(combinations.iter().all(|&v| v == sentinel));
+}
+
+/// An extra column point landing in the row set is a collision; the error
+/// names the row and the extra point, and no output is written.
+#[test]
+fn cauchy_coefficients_reject_row_point_without_writing() {
+    let row: Vec<_> = [1u64, 7, 42].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let col: Vec<_> = [3u64, 9, 100].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let k = row.len();
+    let sentinel = elem::<Gf8B>(0x5A);
+    let mut inverse = vec![sentinel; k * k];
+    let mut fused = vec![sentinel; 2 * k];
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; cauchy_scratch_len(k)];
+    assert_eq!(
+        cauchy_inverse_coefficients_into_scratch(
+            &mut inverse,
+            &mut fused,
+            &row,
+            &col,
+            &[elem::<Gf8B>(33), elem::<Gf8B>(7)],
+            &mut scratch
+        )
+        .unwrap_err(),
+        CollisionError {
+            first_axis: CollisionAxis::Row,
+            first_index: 1,
+            second_axis: CollisionAxis::Point,
+            second_index: 1,
+        }
+    );
+    assert!(inverse.iter().all(|&v| v == sentinel));
+    assert!(fused.iter().all(|&v| v == sentinel));
+}
+
+/// Whether every square minor of `cauchy` is nonsingular: the MDS property,
+/// checked by exhaustive minor enumeration through `Ple` at small sizes.
+fn is_mds<F: FieldBuffer>(cauchy: &Cauchy<F>) -> bool {
+    let (k, m) = (cauchy.rows(), cauchy.cols());
+    for r in 1..=k.min(m) {
+        for row_sel in combinations(k, r) {
+            for col_sel in combinations(m, r) {
+                let mut minor = Matrix::<F>::zeros(r, r).unwrap();
+                for (a, &ri) in row_sel.iter().enumerate() {
+                    for (b, &cj) in col_sel.iter().enumerate() {
+                        minor.set(a, b, cauchy.coefficient(ri, cj));
+                    }
+                }
+                if Ple::decompose(minor).rank() < r {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 #[test]
-fn cauchy_is_mds_matches_reference() {
-    // Every valid Cauchy is MDS; `is_mds` returns true across these sizes.
+fn cauchy_mds_matches_reference() {
+    // Every valid Cauchy is MDS; the exhaustive check agrees across sizes.
     for k in 1..=5usize {
         for m in 1..=5usize {
             assert!(
-                Cauchy::<Gf8B>::indexed(k, m).unwrap().is_mds(),
+                is_mds(&Cauchy::<Gf8B>::indexed(k, m).unwrap()),
                 "indexed Cauchy {k}x{m} should be MDS"
             );
         }
     }
     // The geometric policy is MDS too.
     let g = Elem::<Gf8B>::GENERATOR;
-    assert!(Cauchy::<Gf8B>::geometric(4, 4, g).unwrap().is_mds());
+    assert!(is_mds(&Cauchy::<Gf8B>::geometric(4, 4, g).unwrap()));
     // Prime fields and nonzero multipliers change no minor's rank.
     for k in 1..=4usize {
         for m in 1..=4usize {
             assert!(
-                Cauchy::<Mersenne31>::indexed(k, m).unwrap().is_mds(),
+                is_mds(&Cauchy::<Mersenne31>::indexed(k, m).unwrap()),
                 "indexed Cauchy {k}x{m} over Mersenne31 should be MDS"
             );
         }
@@ -493,9 +646,136 @@ fn cauchy_is_mds_matches_reference() {
         .iter()
         .map(|&i| elem::<Mersenne31>(i))
         .collect();
-    let scaled =
-        Cauchy::<Mersenne31>::from_points_scaled(&row, &col, &row_scales, &col_scales).unwrap();
-    assert!(scaled.is_mds(), "scaled Cauchy should be MDS");
+    let scaled = Cauchy::<Mersenne31>::from_points(&row, &col)
+        .unwrap()
+        .with_scales(&row_scales, &col_scales)
+        .unwrap();
+    assert!(is_mds(&scaled), "scaled Cauchy should be MDS");
+}
+
+/// Builds a scaled Cauchy from raw integer encodings, runs the square checks
+/// of [`check_cauchy_square`] (independent-multiply identity and the
+/// `Ple::inverse` differential), and pins the coefficient formula
+/// `r_i · s_j / (x_i − y_j)` entry for entry.
+fn check_scaled_cauchy<F: FieldBuffer>(row: &[u64], col: &[u64], rs: &[u64], cs: &[u64]) {
+    let row: Vec<_> = row.iter().map(|&i| elem::<F>(i)).collect();
+    let col: Vec<_> = col.iter().map(|&i| elem::<F>(i)).collect();
+    let row_scales: Vec<_> = rs.iter().map(|&i| elem::<F>(i)).collect();
+    let col_scales: Vec<_> = cs.iter().map(|&i| elem::<F>(i)).collect();
+    let scaled = Cauchy::<F>::from_points(&row, &col)
+        .expect("valid sets")
+        .with_scales(&row_scales, &col_scales)
+        .expect("nonzero scales");
+    check_cauchy_square(&scaled);
+    for i in 0..scaled.rows() {
+        for j in 0..scaled.cols() {
+            let want = row_scales[i]
+                .mul(col_scales[j])
+                .mul(row[i].sub(col[j]).inv());
+            assert_eq!(
+                scaled.coefficient(i, j),
+                want,
+                "scaled coefficient ({i},{j}) must be r_i · s_j / (x_i − y_j)"
+            );
+        }
+    }
+}
+
+/// Scaled Cauchy: multipliers are diagonal factors, so the scaled matrix
+/// round-trips over a binary and two prime fields, each checked against
+/// `Ple::inverse` through [`check_cauchy_square`].
+#[test]
+fn cauchy_scaled_round_trips() {
+    let row: Vec<_> = [1u64, 7, 42].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let col: Vec<_> = [3u64, 9, 100].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let row_scales: Vec<_> = [2u64, 3, 5].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let col_scales: Vec<_> = [11u64, 13, 17].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let scaled = Cauchy::<Gf8B>::from_points(&row, &col)
+        .unwrap()
+        .with_scales(&row_scales, &col_scales)
+        .unwrap();
+    check_cauchy_square(&scaled);
+    for i in 0..scaled.rows() {
+        for j in 0..scaled.cols() {
+            let want = row_scales[i]
+                .mul(col_scales[j])
+                .mul(row[i].sub(col[j]).inv());
+            assert_eq!(
+                scaled.coefficient(i, j),
+                want,
+                "scaled coefficient ({i},{j})"
+            );
+        }
+    }
+
+    check_scaled_cauchy::<Mersenne31>(
+        &[5, 70_000, 123],
+        &[9, 654_321, 7],
+        &[2, 3, 5],
+        &[11, 13, 17],
+    );
+    check_scaled_cauchy::<Goldilocks>(
+        &[12, 34, 56],
+        &[78, 90, 1_000_003],
+        &[7, 11, 13],
+        &[17, 19, 23],
+    );
+}
+
+/// Scale attachment rejects multiplier slices that do not match their point
+/// sets (a shape precondition, so a panic), and zero multipliers (a
+/// condition-specific error).
+#[test]
+fn cauchy_with_scales_rejects_bad_scales() {
+    let row: Vec<_> = [1u64, 2, 3].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let col: Vec<_> = [4u64, 5].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let unscaled = Cauchy::<Gf8B>::from_points(&row, &col).unwrap();
+    let two = vec![elem::<Gf8B>(2), elem::<Gf8B>(2), elem::<Gf8B>(2)];
+    let col_two = vec![elem::<Gf8B>(2), elem::<Gf8B>(2)];
+
+    // Zero row multiplier at index 1.
+    let bad_row = vec![two[0], elem::<Gf8B>(0), two[2]];
+    assert_eq!(
+        unscaled
+            .clone()
+            .with_scales(&bad_row, &col_two)
+            .unwrap_err(),
+        ZeroScaleError {
+            axis: ScaleAxis::Row,
+            index: 1
+        }
+    );
+    // Zero column multiplier at index 0.
+    let bad_col = vec![elem::<Gf8B>(0), two[0]];
+    assert_eq!(
+        unscaled.clone().with_scales(&two, &bad_col).unwrap_err(),
+        ZeroScaleError {
+            axis: ScaleAxis::Col,
+            index: 0
+        }
+    );
+}
+
+#[test]
+#[should_panic(expected = "cauchy with_scales: row_scales")]
+fn cauchy_with_scales_rejects_short_row_scales() {
+    let row: Vec<_> = [1u64, 2, 3].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let col: Vec<_> = [4u64, 5].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let unscaled = Cauchy::<Gf8B>::from_points(&row, &col).unwrap();
+    let two = vec![elem::<Gf8B>(2), elem::<Gf8B>(2)];
+    let col_two = vec![elem::<Gf8B>(2), elem::<Gf8B>(2)];
+    let _ = unscaled.with_scales(&two, &col_two);
+}
+
+#[test]
+#[should_panic(expected = "cauchy with_scales: col_scales")]
+fn cauchy_with_scales_rejects_long_col_scales() {
+    let row: Vec<_> = [1u64, 2, 3].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let col: Vec<_> = [4u64, 5].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let unscaled = Cauchy::<Gf8B>::from_points(&row, &col).unwrap();
+    let two = vec![elem::<Gf8B>(2), elem::<Gf8B>(2), elem::<Gf8B>(2)];
+    let col_three = vec![elem::<Gf8B>(2), elem::<Gf8B>(2), elem::<Gf8B>(2)];
+    let _ = unscaled.with_scales(&two, &col_three);
 }
 
 #[test]
@@ -503,18 +783,499 @@ fn cauchy_rejects_bad_construction() {
     // Capacity: too many points for the field.
     assert_eq!(
         Cauchy::<Gf8B>::indexed(200, 200).unwrap_err(),
-        StructureError::Capacity {
+        CapacityError {
             requested: 400,
             order: 256
         }
     );
-    // Collision: overlapping sets.
+    // An overflowed k + m is reported as usize::MAX, beyond every order.
+    assert_eq!(
+        Cauchy::<Gf8B>::indexed(usize::MAX, usize::MAX).unwrap_err(),
+        CapacityError {
+            requested: usize::MAX,
+            order: 256
+        }
+    );
+    // A sum beyond usize but within u128 is the same capacity error.
+    assert_eq!(
+        Cauchy::<Gf8B>::indexed(usize::MAX, 1).unwrap_err(),
+        CapacityError {
+            requested: usize::MAX,
+            order: 256
+        }
+    );
+    // On a 64-bit target the sum still exceeds the Goldilocks order,
+    // without overflow; on a narrower target `usize::MAX` is below the
+    // order, so the capacity error would not fire.
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        Cauchy::<Goldilocks>::indexed(usize::MAX, 0).unwrap_err(),
+        CapacityError {
+            requested: usize::MAX,
+            order: Goldilocks::ORDER
+        }
+    );
+}
+
+/// Both descriptor inverse forms honor the row and column multipliers: the
+/// slice and matrix outputs agree entry for entry with `Ple::inverse` of the
+/// materialized scaled matrix, from scratch of exactly `cauchy_scratch_len(k)`.
+fn check_scaled_slice_inverse<F: FieldBuffer>(row: &[u64], col: &[u64], rs: &[u64], cs: &[u64]) {
+    let k = row.len();
+    let row: Vec<_> = row.iter().map(|&i| elem::<F>(i)).collect();
+    let col: Vec<_> = col.iter().map(|&i| elem::<F>(i)).collect();
+    let scales: Vec<_> = rs.iter().map(|&i| elem::<F>(i)).collect();
+    let col_scales: Vec<_> = cs.iter().map(|&i| elem::<F>(i)).collect();
+    let cauchy = Cauchy::<F>::from_points(&row, &col)
+        .unwrap()
+        .with_scales(&scales, &col_scales)
+        .unwrap();
+    let mut c = Matrix::<F>::zeros(k, k).unwrap();
+    cauchy.materialize_into_matrix(&mut c);
+    let mut expected = Matrix::<F>::zeros(k, k).unwrap();
+    Ple::decompose(c.clone())
+        .inverse_into(&mut expected)
+        .expect("scaled cauchy is nonsingular");
+
+    let mut out = vec![Elem::<F>::ZERO; k * k];
+    cauchy
+        .inverse_into_scratch(&mut out, &mut cauchy_scratch::<F>(k))
+        .expect("valid cauchy inverts");
+    let mut got = Matrix::<F>::zeros(k, k).unwrap();
+    cauchy
+        .inverse_into_matrix_scratch(&mut got, &mut cauchy_scratch::<F>(k))
+        .expect("valid cauchy inverts");
+
+    for j in 0..k {
+        for i in 0..k {
+            assert_eq!(
+                out[j * k + i],
+                expected.get(j, i),
+                "slice inverse vs Ple::inverse at (row {j}, column {i})"
+            );
+            assert_eq!(
+                got.get(j, i),
+                expected.get(j, i),
+                "matrix inverse vs Ple::inverse at ({j},{i})"
+            );
+        }
+    }
+    assert_identity::<F>(&naive_mul(&c, &got), k);
+}
+
+/// Scaled Cauchy slice inverse against `Ple`, over two prime fields.
+#[test]
+fn cauchy_scaled_slice_inverse_matches_ple() {
+    check_scaled_slice_inverse::<Mersenne31>(
+        &[5, 70_000, 123, 1_000],
+        &[9, 654_321, 7, 42],
+        &[2, 3, 5, 7],
+        &[11, 13, 17, 19],
+    );
+    check_scaled_slice_inverse::<Goldilocks>(
+        &[12, 34, 56, 78],
+        &[90, 1_000_003, 2_000_003, 3_000_003],
+        &[7, 11, 13, 17],
+        &[17, 19, 23, 29],
+    );
+}
+
+/// The slice-level core writes the same unscaled inverse as the descriptor's
+/// slice form, including the empty matrix.
+#[test]
+fn slice_core_matches_descriptor_inverse() {
+    for k in [0usize, 1, 6] {
+        let cauchy = Cauchy::<Gf8B>::indexed(k, k).unwrap();
+        let mut core = vec![Elem::<Gf8B>::ZERO; k * k];
+        let mut descriptor = vec![Elem::<Gf8B>::ZERO; k * k];
+        let mut scratch = cauchy_scratch::<Gf8B>(k);
+        structmat::cauchy_inverse_into_scratch::<Gf8B>(
+            &mut core,
+            cauchy.row_points(),
+            cauchy.col_points(),
+            &mut scratch,
+        )
+        .unwrap();
+        cauchy
+            .inverse_into_scratch(&mut descriptor, &mut scratch)
+            .unwrap();
+        assert_eq!(core, descriptor, "k = {k}");
+    }
+}
+
+/// A cloned Vandermonde evaluates to the same matrix as its original.
+#[test]
+fn vandermonde_clone_is_an_equal_matrix() {
+    let points: Vec<_> = [1u64, 2, 3].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let vandermonde = Vandermonde::<Gf8B>::from_points(&points).unwrap();
+    let clone = vandermonde.clone();
+    let mut original = vec![Elem::<Gf8B>::ZERO; 9];
+    let mut copied = vec![Elem::<Gf8B>::ZERO; 9];
+    vandermonde.materialize_into(&mut original);
+    clone.materialize_into(&mut copied);
+    assert_eq!(original, copied);
+}
+
+#[test]
+#[should_panic(expected = "cauchy inverse_into_scratch: scratch")]
+fn cauchy_inverse_rejects_short_scratch() {
+    let cauchy = Cauchy::<Gf8B>::indexed(1, 1).unwrap();
+    let mut out = vec![Elem::<Gf8B>::ZERO; 1];
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; 5];
+    let _ = cauchy.inverse_into_scratch(&mut out, &mut scratch);
+}
+
+#[test]
+#[should_panic(expected = "cauchy inverse_into_matrix_scratch: scratch")]
+fn cauchy_inverse_matrix_rejects_short_scratch() {
+    let cauchy = Cauchy::<Gf8B>::indexed(1, 1).unwrap();
+    let mut out = Matrix::<Gf8B>::zeros(1, 1).unwrap();
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; 5];
+    let _ = cauchy.inverse_into_matrix_scratch(&mut out, &mut scratch);
+}
+
+#[test]
+#[should_panic(expected = "cauchy inverse_into_matrix_scratch: requires a square matrix")]
+fn cauchy_inverse_matrix_requires_square() {
+    let cauchy = Cauchy::<Gf8B>::indexed(1, 2).expect("within the field order");
+    let mut scratch = cauchy_scratch::<Gf8B>(1);
+    let _ =
+        cauchy.inverse_into_matrix_scratch(&mut Matrix::<Gf8B>::zeros(1, 1).unwrap(), &mut scratch);
+}
+
+/// Collision errors carry positions, not encoded bytes: within a set the
+/// earlier occurrence is first; across sets the row scan order wins.
+#[test]
+fn cauchy_collision_errors_are_positional() {
+    // Repeated row point: indices 1 and 2.
+    let row: Vec<_> = [1u64, 2, 2].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let col: Vec<_> = [3u64, 4].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    assert_eq!(
+        Cauchy::<Gf8B>::from_points(&row, &col).unwrap_err(),
+        CollisionError {
+            first_axis: CollisionAxis::Row,
+            first_index: 1,
+            second_axis: CollisionAxis::Row,
+            second_index: 2,
+        }
+    );
+    // Row point equal to a column point.
+    let row: Vec<_> = [1u64, 2].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    let col: Vec<_> = [2u64, 3].iter().map(|&i| elem::<Gf8B>(i)).collect();
+    assert_eq!(
+        Cauchy::<Gf8B>::from_points(&row, &col).unwrap_err(),
+        CollisionError {
+            first_axis: CollisionAxis::Row,
+            first_index: 1,
+            second_axis: CollisionAxis::Col,
+            second_index: 0,
+        }
+    );
+}
+
+/// The geometric policy detects a request beyond the generator's
+/// multiplicative order as a collision between exponent 0 and the first
+/// repeat, walking the powers before any allocation. A zero generator has
+/// no multiplicative order and is a precondition, not a collision.
+#[test]
+fn cauchy_geometric_rejects_degenerate_generator() {
+    // g = 1: every power is one, so the two sets collide at once.
+    let one = Elem::<Gf8B>::ONE;
+    assert_eq!(
+        Cauchy::<Gf8B>::geometric(2, 2, one).unwrap_err(),
+        CollisionError {
+            first_axis: CollisionAxis::Row,
+            first_index: 0,
+            second_axis: CollisionAxis::Row,
+            second_index: 1,
+        }
+    );
+    // A request whose sum overflows usize is caught at the first repeat,
+    // with no allocation attempted, on the widest field as well.
+    let one = Elem::<Goldilocks>::ONE;
+    assert_eq!(
+        Cauchy::<Goldilocks>::geometric(usize::MAX, usize::MAX, one).unwrap_err(),
+        CollisionError {
+            first_axis: CollisionAxis::Row,
+            first_index: 0,
+            second_axis: CollisionAxis::Row,
+            second_index: 1,
+        }
+    );
+    // An empty row set maps every exponent through the column axis: the
+    // wrap repeat pairs Col(0) with Col(1), not a nonexistent Row(0).
+    let one = Elem::<Gf8B>::ONE;
+    assert_eq!(
+        Cauchy::<Gf8B>::geometric(0, 2, one).unwrap_err(),
+        CollisionError {
+            first_axis: CollisionAxis::Col,
+            first_index: 0,
+            second_axis: CollisionAxis::Col,
+            second_index: 1,
+        }
+    );
+    // Capacity: a full-order generator over GF(2^8) has order 255, so
+    // 256 powers must wrap; the error is a collision, not a capacity value.
+    // The wrap pairs exponent 0 (row 0) with exponent 255 (column 127).
+    let g = Elem::<Gf8B>::GENERATOR;
+    assert_eq!(
+        Cauchy::<Gf8B>::geometric(128, 128, g).unwrap_err(),
+        CollisionError {
+            first_axis: CollisionAxis::Row,
+            first_index: 0,
+            second_axis: CollisionAxis::Col,
+            second_index: 127,
+        }
+    );
+}
+
+#[test]
+#[should_panic(expected = "cauchy geometric: generator g is zero")]
+fn cauchy_geometric_rejects_zero_generator() {
+    let _ = Cauchy::<Gf8B>::geometric(2, 2, Elem::<Gf8B>::ZERO);
+}
+
+#[test]
+fn cauchy_exposes_its_index_sets() {
+    let cauchy = Cauchy::<Gf8B>::indexed(3, 4).unwrap();
+    assert_eq!(cauchy.rows(), 3);
+    assert_eq!(cauchy.cols(), 4);
+    assert_eq!(
+        cauchy.row_points(),
+        &[elem::<Gf8B>(0), elem::<Gf8B>(1), elem::<Gf8B>(2)]
+    );
+    assert_eq!(
+        cauchy.col_points(),
+        &[
+            elem::<Gf8B>(3),
+            elem::<Gf8B>(4),
+            elem::<Gf8B>(5),
+            elem::<Gf8B>(6)
+        ]
+    );
+}
+
+#[test]
+#[should_panic(expected = "cauchy coefficient: row index")]
+fn cauchy_coefficient_rejects_out_of_bounds_row() {
+    let cauchy = Cauchy::<Gf8B>::indexed(2, 2).unwrap();
+    let _ = cauchy.coefficient(2, 0);
+}
+
+#[test]
+#[should_panic(expected = "cauchy coefficient: column index")]
+fn cauchy_coefficient_rejects_out_of_bounds_column() {
+    let cauchy = Cauchy::<Gf8B>::indexed(2, 2).unwrap();
+    let _ = cauchy.coefficient(0, 5);
+}
+
+/// The slice-level materialize writes the same row-major bytes the dense
+/// `gfm` matrix does.
+#[test]
+fn slice_materialize_matches_the_matrix_forms() {
+    let cauchy = Cauchy::<Gf8B>::indexed(3, 4).unwrap();
+    let mut slice = vec![Elem::<Gf8B>::ZERO; 3 * 4];
+    cauchy.materialize_into(&mut slice);
+    let mut mat = Matrix::<Gf8B>::zeros(3, 4).unwrap();
+    cauchy.materialize_into_matrix(&mut mat);
+    for i in 0..3 {
+        for j in 0..4 {
+            assert_eq!(slice[i * 4 + j], mat.get(i, j), "({i},{j})");
+        }
+    }
+
+    let points: Vec<_> = (0..5u64).map(elem::<Gf8B>).collect();
+    let v = Vandermonde::<Gf8B>::from_points(&points).unwrap();
+    let mut slice = vec![Elem::<Gf8B>::ZERO; 5 * 5];
+    v.materialize_into(&mut slice);
+    let mut mat = Matrix::<Gf8B>::zeros(5, 5).unwrap();
+    v.materialize_into_matrix(&mut mat);
+    for i in 0..5 {
+        for j in 0..5 {
+            assert_eq!(slice[i * 5 + j], mat.get(i, j), "({i},{j})");
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "cauchy materialize_into_matrix: output shape mismatch")]
+fn cauchy_materialize_requires_matching_shape() {
+    let cauchy = Cauchy::<Gf8B>::indexed(3, 4).unwrap();
+    let mut out = Matrix::<Gf8B>::zeros(3, 3).unwrap();
+    cauchy.materialize_into_matrix(&mut out);
+}
+
+#[test]
+#[should_panic(expected = "cauchy materialize_into: output")]
+fn cauchy_materialize_into_rejects_wrong_length() {
+    let cauchy = Cauchy::<Gf8B>::indexed(3, 4).unwrap();
+    let mut out = vec![Elem::<Gf8B>::ZERO; 11];
+    cauchy.materialize_into(&mut out);
+}
+
+#[test]
+#[should_panic(expected = "cauchy inverse_into_scratch: requires a square matrix")]
+fn cauchy_inverse_requires_a_square_matrix() {
+    let cauchy = Cauchy::<Gf8B>::indexed(3, 4).unwrap();
+    let mut out = vec![Elem::<Gf8B>::ZERO; 9];
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; cauchy_scratch_len(3)];
+    let _ = cauchy.inverse_into_scratch(&mut out, &mut scratch);
+}
+
+#[test]
+#[should_panic(expected = "cauchy inverse_into_scratch: output")]
+fn cauchy_inverse_requires_matching_output() {
+    let cauchy = Cauchy::<Gf8B>::indexed(3, 3).unwrap();
+    let mut out = vec![Elem::<Gf8B>::ZERO; 4];
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; cauchy_scratch_len(3)];
+    let _ = cauchy.inverse_into_scratch(&mut out, &mut scratch);
+}
+
+/// The slice-level cores panic, naming the operation and the offending
+/// operand, on any shape violation.
+#[test]
+#[should_panic(expected = "cauchy_inverse_coefficients_into_scratch: col")]
+fn slice_cores_reject_mismatched_col() {
+    let row = [elem::<Gf8B>(1), elem::<Gf8B>(2), elem::<Gf8B>(3)];
+    let col = [elem::<Gf8B>(4), elem::<Gf8B>(5)];
+    let mut inverse = vec![Elem::<Gf8B>::ZERO; 9];
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; cauchy_scratch_len(3)];
+    let _ = cauchy_inverse_coefficients_into_scratch::<Gf8B>(
+        &mut inverse,
+        &mut [],
+        &row,
+        &col,
+        &[],
+        &mut scratch,
+    );
+}
+
+#[test]
+#[should_panic(expected = "cauchy_inverse_coefficients_into_scratch: inverse")]
+fn slice_cores_reject_wrong_inverse_length() {
+    let row = [elem::<Gf8B>(1), elem::<Gf8B>(2), elem::<Gf8B>(3)];
+    let col = [elem::<Gf8B>(4), elem::<Gf8B>(5), elem::<Gf8B>(6)];
+    let mut inverse = vec![Elem::<Gf8B>::ZERO; 8];
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; cauchy_scratch_len(3)];
+    let _ = cauchy_inverse_coefficients_into_scratch::<Gf8B>(
+        &mut inverse,
+        &mut [],
+        &row,
+        &col,
+        &[],
+        &mut scratch,
+    );
+}
+
+#[test]
+#[should_panic(expected = "cauchy_row_combinations_into_scratch: fused destination")]
+fn slice_cores_reject_wrong_combinations_length() {
     let row = [elem::<Gf8B>(1), elem::<Gf8B>(2)];
-    let col = [elem::<Gf8B>(2), elem::<Gf8B>(3)];
-    assert!(matches!(
-        Cauchy::<Gf8B>::from_points(&row, &col),
-        Err(StructureError::Collision { .. })
-    ));
+    let col = [elem::<Gf8B>(3), elem::<Gf8B>(4)];
+    let extra_rows = [elem::<Gf8B>(5), elem::<Gf8B>(6)];
+    let mut inverse = vec![Elem::<Gf8B>::ZERO; 4];
+    let mut combinations = vec![Elem::<Gf8B>::ZERO; 2];
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; cauchy_scratch_len(2)];
+    let _ = cauchy_row_combinations_into_scratch::<Gf8B>(
+        &mut inverse,
+        &mut combinations,
+        &row,
+        &col,
+        &extra_rows,
+        &mut scratch,
+    );
+}
+
+#[test]
+#[should_panic(
+    expected = "cauchy_inverse_into_scratch: scratch has 5 elements where at least 6 are required"
+)]
+fn slice_cores_reject_short_scratch() {
+    let row = [elem::<Gf8B>(1)];
+    let col = [elem::<Gf8B>(2)];
+    let mut inverse = vec![Elem::<Gf8B>::ZERO; 1];
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; 5];
+    let _ = structmat::cauchy_inverse_into_scratch::<Gf8B>(&mut inverse, &row, &col, &mut scratch);
+}
+
+/// `cauchy_scratch_len` checks its arithmetic.
+#[test]
+#[should_panic(expected = "cauchy_scratch_len: 4 * k + 2 overflows usize")]
+fn scratch_len_rejects_overflow() {
+    let _ = cauchy_scratch_len(usize::MAX / 4 + 1);
+}
+
+/// Every condition-specific error is a `core::error::Error` unconditionally.
+#[test]
+fn construction_errors_implement_core_error() {
+    let capacity = CapacityError {
+        requested: 300,
+        order: 256,
+    };
+    let collision = CollisionError {
+        first_axis: CollisionAxis::Row,
+        first_index: 0,
+        second_axis: CollisionAxis::Col,
+        second_index: 1,
+    };
+    let zero_scale = ZeroScaleError {
+        axis: ScaleAxis::Row,
+        index: 0,
+    };
+    let _: &dyn core::error::Error = &capacity;
+    let _: &dyn core::error::Error = &collision;
+    let _: &dyn core::error::Error = &zero_scale;
+}
+
+/// The condition-specific errors render their condition, axes, and
+/// positions: the `Display` messages a caller reports with, exact per
+/// variant.
+#[test]
+fn error_displays_name_the_condition_and_position() {
+    assert_eq!(
+        CollisionError {
+            first_axis: CollisionAxis::Row,
+            first_index: 1,
+            second_axis: CollisionAxis::Col,
+            second_index: 0,
+        }
+        .to_string(),
+        "structured-matrix points coincide: row index 1 and column index 0"
+    );
+    assert_eq!(
+        CollisionError {
+            first_axis: CollisionAxis::Point,
+            first_index: 0,
+            second_axis: CollisionAxis::Point,
+            second_index: 2,
+        }
+        .to_string(),
+        "structured-matrix points coincide: point index 0 and point index 2"
+    );
+    assert_eq!(
+        CapacityError {
+            requested: 300,
+            order: 256,
+        }
+        .to_string(),
+        "structured-matrix construction needs 300 distinct points over a field of 256 elements"
+    );
+    assert_eq!(
+        ZeroScaleError {
+            axis: ScaleAxis::Row,
+            index: 1,
+        }
+        .to_string(),
+        "cauchy row scale at index 1 is zero"
+    );
+    assert_eq!(
+        ZeroScaleError {
+            axis: ScaleAxis::Col,
+            index: 2,
+        }
+        .to_string(),
+        "cauchy column scale at index 2 is zero"
+    );
 }
 
 #[test]
@@ -523,9 +1284,9 @@ fn vandermonde_round_trips() {
         let points: Vec<_> = (0..n as u64).map(elem::<Gf8B>).collect();
         let v = Vandermonde::<Gf8B>::from_points(&points).unwrap();
         let mut vm = Matrix::<Gf8B>::zeros(n, n).unwrap();
-        v.materialize_into(&mut vm);
+        v.materialize_into_matrix(&mut vm);
         let mut vinv = Matrix::<Gf8B>::zeros(n, n).unwrap();
-        v.inverse_into(&mut vinv);
+        v.inverse_into_matrix(&mut vinv);
         assert_identity::<Gf8B>(&naive_mul(&vm, &vinv), n);
         assert_identity::<Gf8B>(&naive_mul(&vinv, &vm), n);
     }
@@ -535,18 +1296,18 @@ fn vandermonde_round_trips() {
         let points: Vec<_> = (0..n as u64).map(elem::<Mersenne31>).collect();
         let v = Vandermonde::<Mersenne31>::from_points(&points).unwrap();
         let mut vm = Matrix::<Mersenne31>::zeros(n, n).unwrap();
-        v.materialize_into(&mut vm);
+        v.materialize_into_matrix(&mut vm);
         let mut vinv = Matrix::<Mersenne31>::zeros(n, n).unwrap();
-        v.inverse_into(&mut vinv);
+        v.inverse_into_matrix(&mut vinv);
         assert_identity::<Mersenne31>(&naive_mul(&vm, &vinv), n);
         assert_identity::<Mersenne31>(&naive_mul(&vinv, &vm), n);
     }
     let points: Vec<_> = (0..8u64).map(elem::<Goldilocks>).collect();
     let v = Vandermonde::<Goldilocks>::from_points(&points).unwrap();
     let mut vm = Matrix::<Goldilocks>::zeros(8, 8).unwrap();
-    v.materialize_into(&mut vm);
+    v.materialize_into_matrix(&mut vm);
     let mut vinv = Matrix::<Goldilocks>::zeros(8, 8).unwrap();
-    v.inverse_into(&mut vinv);
+    v.inverse_into_matrix(&mut vinv);
     assert_identity::<Goldilocks>(&naive_mul(&vm, &vinv), 8);
     assert_identity::<Goldilocks>(&naive_mul(&vinv, &vm), 8);
 }
@@ -570,9 +1331,9 @@ fn check_vandermonde_inverse_ple<F: FieldBuffer>(n: usize) {
     let points: Vec<_> = (0..n as u64).map(elem::<F>).collect();
     let v = Vandermonde::<F>::from_points(&points).unwrap();
     let mut vm = Matrix::<F>::zeros(n, n).unwrap();
-    v.materialize_into(&mut vm);
+    v.materialize_into_matrix(&mut vm);
     let mut vinv = Matrix::<F>::zeros(n, n).unwrap();
-    v.inverse_into(&mut vinv);
+    v.inverse_into_matrix(&mut vinv);
     let ple = Ple::decompose(vm.clone());
     let mut ple_inv = Matrix::<F>::zeros(n, n).unwrap();
     ple.inverse_into(&mut ple_inv).unwrap();
@@ -583,201 +1344,173 @@ fn check_vandermonde_inverse_ple<F: FieldBuffer>(n: usize) {
     }
 }
 
-/// The documented trap: a *submatrix* of a Vandermonde matrix need not be
-/// nonsingular, so "Vandermonde RS" is not MDS for every erasure pattern.
-/// This exhibits a concrete singular square submatrix, backing the `# Warning`
-/// on [`Vandermonde`].
+/// The documented orientation: the Lagrange basis coefficient vectors are
+/// the **columns** of `V⁻¹`. Column `i` evaluated at each point must give
+/// one at `x_i` and zero elsewhere.
 #[test]
-fn singular_submatrix_exists() {
-    let n = 7usize;
+fn vandermonde_inverse_columns_are_lagrange_vectors() {
+    let n = 5usize;
     let points: Vec<_> = (0..n as u64).map(elem::<Gf8B>).collect();
     let v = Vandermonde::<Gf8B>::from_points(&points).unwrap();
-    // Search every square submatrix (row subset × column subset) for one that
-    // is rank-deficient.
-    let mut found = None;
-    'search: for r in 2..=n {
-        for rows in combinations(n, r) {
-            for cols in combinations(n, r) {
-                let mut minor = Matrix::<Gf8B>::zeros(r, r).unwrap();
-                for (a, &ri) in rows.iter().enumerate() {
-                    for (b, &cj) in cols.iter().enumerate() {
-                        minor.set(a, b, v.coeff(ri, cj));
-                    }
-                }
-                if Ple::decompose(minor).rank() < r {
-                    found = Some((rows.clone(), cols.clone()));
-                    break 'search;
-                }
-            }
+    let mut vinv = vec![Elem::<Gf8B>::ZERO; n * n];
+    v.inverse_into(&mut vinv);
+    for i in 0..n {
+        for (m, &point) in points.iter().enumerate() {
+            // Evaluate column i's coefficient vector at x_m.
+            let mut power = Elem::<Gf8B>::ONE;
+            let value = (0..n).fold(Elem::<Gf8B>::ZERO, |acc, j| {
+                let term = vinv[j * n + i].mul(power);
+                power = power.mul(point);
+                acc.add(term)
+            });
+            let want = if m == i {
+                Elem::<Gf8B>::ONE
+            } else {
+                Elem::<Gf8B>::ZERO
+            };
+            assert_eq!(value, want, "column {i} of V⁻¹ at x_{m}");
         }
     }
+}
+
+/// The documented trap: a *submatrix* of a Vandermonde matrix need not be
+/// nonsingular, so a raw `[I | V']` generator is not MDS for every erasure
+/// pattern. The witness is concrete and every point is nonzero: `0xBC` has
+/// multiplicative order three (`0xBC³ = 1`, `0xBC ≠ 1`), so the points
+/// `0x02` and `0x02 · 0xBC = 0x63` agree in every third power, and the rows
+/// the matrix on `{0x02, 0x63, 0x01, 0x03}` places over the columns `x⁰`
+/// and `x³` are equal — a singular 2 × 2 minor with no zero row. This
+/// backs the `# Warning` on [`Vandermonde`].
+#[test]
+fn singular_submatrix_exists() {
+    let omega = elem::<Gf8B>(0xBC);
+    assert_eq!(
+        omega.mul(omega).mul(omega),
+        Elem::<Gf8B>::ONE,
+        "0xBC has multiplicative order three"
+    );
+    let a = elem::<Gf8B>(0x02);
+    let b = a.mul(omega);
+    assert_eq!(b, elem::<Gf8B>(0x63), "0x02 · 0xBC");
+    let points = [a, b, elem::<Gf8B>(0x01), elem::<Gf8B>(0x03)];
+    let v = Vandermonde::<Gf8B>::from_points(&points).expect("distinct nonzero points");
+    let mut minor = Matrix::<Gf8B>::zeros(2, 2).expect("square minor");
+    minor.set(0, 0, v.coefficient(0, 0));
+    minor.set(0, 1, v.coefficient(0, 3));
+    minor.set(1, 0, v.coefficient(1, 0));
+    minor.set(1, 1, v.coefficient(1, 3));
+    assert_eq!(minor.get(0, 0), Elem::<Gf8B>::ONE, "x⁰ at the first point");
+    assert_eq!(minor.get(1, 0), Elem::<Gf8B>::ONE, "x⁰ at the second point");
+    assert_eq!(
+        minor.get(0, 1),
+        minor.get(1, 1),
+        "a³ = (a · ω)³ = a³ · ω³ = a³"
+    );
     assert!(
-        found.is_some(),
-        "expected a singular Vandermonde submatrix to exist"
+        Ple::decompose(minor).rank() < 2,
+        "the rows on the columns x⁰ and x³ must be singular"
     );
 }
 
+/// The same trap over an odd characteristic: the points `1` and `−1` on
+/// Mersenne31 with the power columns `x⁰` and `x²` give two equal rows,
+/// since `x² = 1` at both.
 #[test]
-fn structure_error_display_names_the_offense() {
-    let capacity = StructureError::Capacity {
-        requested: 300,
-        order: 256,
-    };
+fn singular_submatrix_exists_over_odd_field() {
+    let points = [elem::<Mersenne31>(0), elem(1), elem(2_147_483_646)];
+    let v = Vandermonde::<Mersenne31>::from_points(&points).unwrap();
+    let mut minor = Matrix::<Mersenne31>::zeros(2, 2).unwrap();
+    minor.set(0, 0, v.coefficient(1, 0));
+    minor.set(0, 1, v.coefficient(1, 2));
+    minor.set(1, 0, v.coefficient(2, 0));
+    minor.set(1, 1, v.coefficient(2, 2));
+    assert_eq!(minor.get(0, 0), minor.get(1, 0), "x^0 = 1 at 1 and −1");
+    assert_eq!(minor.get(0, 1), minor.get(1, 1), "x^2 = 1 at 1 and −1");
     assert!(
-        capacity
-            .to_string()
-            .contains("300 distinct points over a field of 256"),
-        "capacity message: {}",
-        capacity
+        Ple::decompose(minor).rank() < 2,
+        "the rows 1 and 2, columns 0 and 2 submatrix on 0, 1, −1 must be singular"
     );
-    let collision = StructureError::Collision { value: 0xAB };
-    assert!(
-        collision
-            .to_string()
-            .contains("point 0xab is repeated or not disjoint"),
-        "collision message: {}",
-        collision
-    );
-}
-
-#[cfg(feature = "std")]
-#[test]
-fn structure_error_implements_std_error() {
-    let capacity = StructureError::Capacity {
-        requested: 300,
-        order: 256,
-    };
-    let collision = StructureError::Collision { value: 0xAB };
-    let _: &dyn std::error::Error = &capacity;
-    let _: &dyn std::error::Error = &collision;
 }
 
 #[test]
 fn vandermonde_rejects_bad_construction() {
-    // Capacity: more points than the field holds.
+    // More distinct points than the field holds is impossible, so the
+    // collision check fires: a 257-point selection over GF(2^8) must repeat.
     let many: Vec<_> = (0..257u64).map(elem::<Gf8B>).collect();
     assert!(matches!(
         Vandermonde::<Gf8B>::from_points(&many),
-        Err(StructureError::Capacity { .. })
+        Err(CollisionError { .. })
     ));
-    // Collision: a repeated evaluation point.
+    // Collision: a repeated evaluation point, reported positionally.
     let points = [elem::<Gf8B>(5), elem::<Gf8B>(9), elem::<Gf8B>(5)];
-    assert!(matches!(
-        Vandermonde::<Gf8B>::from_points(&points),
-        Err(StructureError::Collision { .. })
-    ));
+    assert_eq!(
+        Vandermonde::<Gf8B>::from_points(&points).unwrap_err(),
+        CollisionError {
+            first_axis: CollisionAxis::Point,
+            first_index: 0,
+            second_axis: CollisionAxis::Point,
+            second_index: 2,
+        }
+    );
 }
 
 #[test]
 fn vandermonde_empty_is_trivially_invertible() {
     let v = Vandermonde::<Gf8B>::from_points(&[]).unwrap();
-    assert_eq!(v.order(), 0);
+    assert_eq!((v.rows(), v.cols()), (0, 0));
     assert!(v.points().is_empty());
     let mut out = Matrix::<Gf8B>::zeros(0, 0).unwrap();
-    v.materialize_into(&mut out);
-    v.inverse_into(&mut out);
+    v.materialize_into_matrix(&mut out);
+    v.inverse_into_matrix(&mut out);
+    let mut slice: [Elem<Gf8B>; 0] = [];
+    v.materialize_into(&mut slice);
+    v.inverse_into(&mut slice);
 }
 
 #[test]
-#[should_panic(expected = "index out of bounds")]
-fn vandermonde_coeff_rejects_out_of_bounds() {
+#[should_panic(expected = "vandermonde coefficient: row index")]
+fn vandermonde_coefficient_rejects_out_of_bounds_row() {
     let v = Vandermonde::<Gf8B>::from_points(&[elem::<Gf8B>(1)]).unwrap();
-    let _ = v.coeff(0, 1);
+    let _ = v.coefficient(1, 0);
 }
 
 #[test]
-#[should_panic(expected = "vandermonde output shape mismatch")]
+#[should_panic(expected = "vandermonde coefficient: column index")]
+fn vandermonde_coefficient_rejects_out_of_bounds_column() {
+    let v = Vandermonde::<Gf8B>::from_points(&[elem::<Gf8B>(1)]).unwrap();
+    let _ = v.coefficient(0, 1);
+}
+
+#[test]
+#[should_panic(expected = "vandermonde materialize_into_matrix: output shape mismatch")]
 fn vandermonde_materialize_requires_matching_shape() {
     let v = Vandermonde::<Gf8B>::from_points(&[elem::<Gf8B>(1), elem::<Gf8B>(2)]).unwrap();
     let mut out = Matrix::<Gf8B>::zeros(2, 3).unwrap();
-    v.materialize_into(&mut out);
+    v.materialize_into_matrix(&mut out);
 }
 
 #[test]
-#[should_panic(expected = "vandermonde inverse output shape mismatch")]
+#[should_panic(expected = "vandermonde inverse_into_matrix: output shape mismatch")]
 fn vandermonde_inverse_requires_matching_shape() {
     let v = Vandermonde::<Gf8B>::from_points(&[elem::<Gf8B>(1), elem::<Gf8B>(2)]).unwrap();
     let mut out = Matrix::<Gf8B>::zeros(3, 3).unwrap();
+    v.inverse_into_matrix(&mut out);
+}
+
+#[test]
+#[should_panic(expected = "vandermonde inverse_into: output")]
+fn vandermonde_inverse_into_rejects_wrong_length() {
+    let v = Vandermonde::<Gf8B>::from_points(&[elem::<Gf8B>(1), elem::<Gf8B>(2)]).unwrap();
+    let mut out = vec![Elem::<Gf8B>::ZERO; 3];
     v.inverse_into(&mut out);
 }
 
 #[test]
-fn cauchy_geometric_rejects_degenerate_generator() {
-    // g = 1: every power is one, so the two sets collide at once.
-    let one = Elem::<Gf8B>::ONE;
-    assert!(matches!(
-        Cauchy::<Gf8B>::geometric(2, 2, one),
-        Err(StructureError::Collision { .. })
-    ));
-    // Capacity fires before any power is drawn.
-    assert!(matches!(
-        Cauchy::<Gf8B>::geometric(200, 200, one),
-        Err(StructureError::Capacity { .. })
-    ));
-}
-
-#[test]
-fn cauchy_exposes_its_index_sets() {
-    let cauchy = Cauchy::<Gf8B>::indexed(3, 4).unwrap();
-    assert_eq!(cauchy.rows(), 3);
-    assert_eq!(cauchy.cols(), 4);
-    assert_eq!(
-        cauchy.row_vars(),
-        &[elem::<Gf8B>(0), elem::<Gf8B>(1), elem::<Gf8B>(2)]
-    );
-    assert_eq!(
-        cauchy.col_vars(),
-        &[
-            elem::<Gf8B>(3),
-            elem::<Gf8B>(4),
-            elem::<Gf8B>(5),
-            elem::<Gf8B>(6)
-        ]
-    );
-}
-
-#[test]
-#[should_panic(expected = "index out of bounds")]
-fn cauchy_coeff_rejects_out_of_bounds() {
-    let cauchy = Cauchy::<Gf8B>::indexed(2, 2).unwrap();
-    let _ = cauchy.coeff(2, 0);
-}
-
-#[test]
-#[should_panic(expected = "cauchy output shape mismatch")]
-fn cauchy_materialize_requires_matching_shape() {
-    let cauchy = Cauchy::<Gf8B>::indexed(3, 4).unwrap();
-    let mut out = Matrix::<Gf8B>::zeros(3, 3).unwrap();
-    cauchy.materialize_into(&mut out);
-}
-
-#[test]
-#[should_panic(expected = "cauchy inverse requires a square matrix")]
-fn cauchy_inverse_requires_a_square_matrix() {
-    let cauchy = Cauchy::<Gf8B>::indexed(3, 4).unwrap();
-    let mut out = Matrix::<Gf8B>::zeros(3, 3).unwrap();
-    cauchy.inverse_into(&mut out);
-}
-
-#[test]
-#[should_panic(expected = "cauchy inverse output shape mismatch")]
-fn cauchy_inverse_requires_matching_output() {
-    let cauchy = Cauchy::<Gf8B>::indexed(3, 3).unwrap();
-    let mut out = Matrix::<Gf8B>::zeros(2, 2).unwrap();
-    cauchy.inverse_into(&mut out);
-}
-
-#[test]
-fn debug_reports_shape_without_the_point_sets() {
-    let cauchy = Cauchy::<Gf8B>::indexed(3, 5).unwrap();
-    let cauchy_debug = format!("{cauchy:?}");
-    assert!(cauchy_debug.contains("Cauchy"), "{cauchy_debug}");
+#[should_panic(expected = "vandermonde materialize_into: output")]
+fn vandermonde_materialize_into_rejects_wrong_length() {
     let v = Vandermonde::<Gf8B>::from_points(&[elem::<Gf8B>(1), elem::<Gf8B>(2)]).unwrap();
-    let vandermonde_debug = format!("{v:?}");
-    assert!(
-        vandermonde_debug.contains("Vandermonde"),
-        "{vandermonde_debug}"
-    );
+    let mut out = vec![Elem::<Gf8B>::ZERO; 3];
+    v.materialize_into(&mut out);
 }
 
 /// Every `r`-subset of `0..n`, ascending.
@@ -804,4 +1537,954 @@ fn combinations(n: usize, r: usize) -> Vec<Vec<usize>> {
             }
         }
     }
+}
+
+/// A scaled Cauchy over `F` on the little-endian points `row` and `col`,
+/// with multipliers drawn from the fixed-seed LCG stream `seed`, offset by
+/// one so none is zero.
+fn scaled_cauchy<F: FieldBuffer>(row: &[u64], col: &[u64], seed: u64) -> Cauchy<F> {
+    let points =
+        |values: &[u64]| -> Vec<Elem<F>> { values.iter().map(|&i| elem::<F>(i)).collect() };
+    let scales = |len: usize, offset: u64| -> Vec<Elem<F>> {
+        noise(len, seed + offset)
+            .into_iter()
+            .map(|byte| elem::<F>(u64::from(byte) + 1))
+            .collect()
+    };
+    Cauchy::<F>::from_points(&points(row), &points(col))
+        .expect("disjoint point sets")
+        .with_scales(&scales(row.len(), 0), &scales(col.len(), 1))
+        .expect("nonzero multipliers")
+}
+
+/// The selected submatrix keeps the exact position order and carries the
+/// points and multipliers of those positions.
+#[test]
+fn cauchy_submatrix_preserves_order_and_scales() {
+    let cauchy = scaled_cauchy::<Gf8B>(&[1, 3, 5, 7], &[2, 4, 6, 8, 10], 11);
+    let rows = [3usize, 0, 2];
+    let cols = [4usize, 1];
+    let sub = cauchy.submatrix(&rows, &cols).expect("distinct positions");
+    assert_eq!((sub.rows(), sub.cols()), (3, 2));
+    for (i, &position) in rows.iter().enumerate() {
+        assert_eq!(sub.row_points()[i], cauchy.row_points()[position]);
+        assert_eq!(sub.row_scales()[i], cauchy.row_scales()[position]);
+    }
+    for (j, &position) in cols.iter().enumerate() {
+        assert_eq!(sub.col_points()[j], cauchy.col_points()[position]);
+        assert_eq!(sub.col_scales()[j], cauchy.col_scales()[position]);
+    }
+    for i in 0..rows.len() {
+        for j in 0..cols.len() {
+            assert_eq!(sub.coefficient(i, j), cauchy.coefficient(rows[i], cols[j]));
+        }
+    }
+
+    // The full selection, in order, is the same matrix.
+    let all = cauchy
+        .submatrix(&[0, 1, 2, 3], &[0, 1, 2, 3, 4])
+        .expect("distinct positions");
+    assert_eq!(all.row_points(), cauchy.row_points());
+    assert_eq!(all.col_points(), cauchy.col_points());
+    assert_eq!(all.row_scales(), cauchy.row_scales());
+    assert_eq!(all.col_scales(), cauchy.col_scales());
+    let mut full = vec![Elem::<Gf8B>::ZERO; 20];
+    let mut same = vec![Elem::<Gf8B>::ZERO; 20];
+    cauchy.materialize_into(&mut full);
+    all.materialize_into(&mut same);
+    assert_eq!(full, same);
+}
+
+/// A repeated position within one selection slice is a collision carrying
+/// the two positions in that slice; a row position and a column position
+/// may coincide, since they select from different sets.
+#[test]
+fn cauchy_submatrix_rejects_repeated_positions() {
+    let cauchy = Cauchy::<Gf8B>::indexed(4, 5).unwrap();
+    assert_eq!(
+        cauchy.submatrix(&[0, 3, 1, 3], &[0, 1]).unwrap_err(),
+        CollisionError {
+            first_axis: CollisionAxis::Row,
+            first_index: 1,
+            second_axis: CollisionAxis::Row,
+            second_index: 3,
+        }
+    );
+    assert_eq!(
+        cauchy.submatrix(&[0, 1], &[4, 2, 2, 0]).unwrap_err(),
+        CollisionError {
+            first_axis: CollisionAxis::Col,
+            first_index: 1,
+            second_axis: CollisionAxis::Col,
+            second_index: 2,
+        }
+    );
+    cauchy
+        .submatrix(&[2, 0], &[2, 0])
+        .expect("positions across the two slices are independent");
+}
+
+#[test]
+#[should_panic(expected = "cauchy submatrix: row_indices")]
+fn cauchy_submatrix_rejects_out_of_bounds_row() {
+    let _ = Cauchy::<Gf8B>::indexed(4, 5)
+        .unwrap()
+        .submatrix(&[0, 4], &[0]);
+}
+
+#[test]
+#[should_panic(expected = "cauchy submatrix: col_indices")]
+fn cauchy_submatrix_rejects_out_of_bounds_col() {
+    let _ = Cauchy::<Gf8B>::indexed(4, 5).unwrap().submatrix(&[0], &[5]);
+}
+
+/// Writes the inverse of a scaled square submatrix and checks it against the
+/// `Ple` inverse of the materialized submatrix and against multiplication
+/// by the submatrix itself.
+fn check_submatrix_inverse<F: FieldBuffer>(
+    cauchy: &Cauchy<F>,
+    base_rows: &[usize],
+    base_cols: &[usize],
+) {
+    let k = base_rows.len();
+    let mut inverse = vec![Elem::<F>::ZERO; k * k];
+    let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(k)];
+    cauchy
+        .submatrix_inverse_into_scratch(&mut inverse, base_rows, base_cols, &mut scratch)
+        .expect("distinct positions");
+
+    let sub = cauchy
+        .submatrix(base_rows, base_cols)
+        .expect("distinct positions");
+    let mut matrix = Matrix::<F>::zeros(k, k).unwrap();
+    sub.materialize_into_matrix(&mut matrix);
+    let mut expected = Matrix::<F>::zeros(k, k).unwrap();
+    Ple::decompose(matrix.clone())
+        .inverse_into(&mut expected)
+        .expect("a square Cauchy submatrix is nonsingular");
+    for row in 0..k {
+        for column in 0..k {
+            assert_eq!(
+                inverse[row * k + column],
+                expected.get(row, column),
+                "submatrix inverse vs Ple::inverse at ({row},{column})"
+            );
+        }
+    }
+
+    // `inverse · G[I, J]` is the identity, by an independent multiply.
+    for a in 0..k {
+        for b in 0..k {
+            let product = (0..k).fold(Elem::<F>::ZERO, |acc, j| {
+                acc.add(inverse[a * k + j].mul(sub.coefficient(j, b)))
+            });
+            let want = if a == b {
+                Elem::<F>::ONE
+            } else {
+                Elem::<F>::ZERO
+            };
+            assert_eq!(product, want, "inverse · submatrix at ({a},{b})");
+        }
+    }
+}
+
+/// Scaled square submatrices selected out of rectangular matrices invert
+/// correctly over a binary and two odd-characteristic fields, in a
+/// non-monotonic position order.
+#[test]
+fn cauchy_submatrix_inverse_matches_ple() {
+    let binary = scaled_cauchy::<Gf8B>(&[1, 3, 5, 7, 9], &[2, 4, 6, 8, 10, 12], 11);
+    check_submatrix_inverse(&binary, &[4, 0, 2], &[5, 1, 3]);
+    let mersenne = scaled_cauchy::<Mersenne31>(
+        &[5, 70_000, 123, 1_000, 2_000_000_000],
+        &[9, 654_321, 7, 42, 1_000_003, 3],
+        23,
+    );
+    check_submatrix_inverse(&mersenne, &[1, 3, 0, 4], &[2, 0, 5, 4]);
+    let goldilocks = scaled_cauchy::<Goldilocks>(
+        &[12, 34, 56, 78, 90],
+        &[1_000_003, 2_000_003, 3_000_003, 17, 29, 41],
+        37,
+    );
+    check_submatrix_inverse(&goldilocks, &[3, 1, 4, 0, 2], &[4, 0, 3, 1, 2]);
+}
+
+/// The identity selection writes exactly the slice-level core's inverse,
+/// and the empty selection writes nothing.
+#[test]
+fn cauchy_submatrix_inverse_equals_the_slice_core_on_the_full_matrix() {
+    let cauchy = Cauchy::<Gf8B>::indexed(5, 5).unwrap();
+    let identity: Vec<usize> = (0..5).collect();
+    let mut selected = vec![Elem::<Gf8B>::ZERO; 25];
+    cauchy
+        .submatrix_inverse_into_scratch(
+            &mut selected,
+            &identity,
+            &identity,
+            &mut cauchy_scratch::<Gf8B>(5),
+        )
+        .expect("distinct positions");
+    let mut core = vec![Elem::<Gf8B>::ZERO; 25];
+    structmat::cauchy_inverse_into_scratch::<Gf8B>(
+        &mut core,
+        cauchy.row_points(),
+        cauchy.col_points(),
+        &mut cauchy_scratch::<Gf8B>(5),
+    )
+    .expect("distinct points");
+    assert_eq!(selected, core);
+
+    let mut empty: [Elem<Gf8B>; 0] = [];
+    cauchy
+        .submatrix_inverse_into_scratch(&mut empty, &[], &[], &mut cauchy_scratch::<Gf8B>(0))
+        .expect("no positions to repeat");
+}
+
+/// A repeated base position is reported in every submatrix form with its
+/// two positions in the slice, and nothing is written to either output.
+#[test]
+fn cauchy_submatrix_forms_reject_repeated_base_positions_without_writing() {
+    let cauchy = Cauchy::<Gf8B>::indexed(4, 5).unwrap();
+    let sentinel = elem::<Gf8B>(0x5A);
+    let mut inverse = vec![sentinel; 16];
+    let mut combinations = vec![sentinel; 8];
+    let mut coefficients = vec![sentinel; 8];
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; cauchy_scratch_len(4)];
+    let repeated_row = CollisionError {
+        first_axis: CollisionAxis::Row,
+        first_index: 1,
+        second_axis: CollisionAxis::Row,
+        second_index: 3,
+    };
+    let repeated_col = CollisionError {
+        first_axis: CollisionAxis::Col,
+        first_index: 1,
+        second_axis: CollisionAxis::Col,
+        second_index: 3,
+    };
+    let rows = [0usize, 2, 1, 2];
+    let cols = [0usize, 1, 2, 3];
+    let assert_untouched = |inverse: &[Elem<Gf8B>], fused: &[Elem<Gf8B>]| {
+        assert!(inverse.iter().all(|&v| v == sentinel));
+        assert!(fused.iter().all(|&v| v == sentinel));
+    };
+
+    assert_eq!(
+        cauchy
+            .submatrix_inverse_into_scratch(&mut inverse, &rows, &cols, &mut scratch)
+            .unwrap_err(),
+        repeated_row
+    );
+    assert_untouched(&inverse, &[]);
+    assert_eq!(
+        cauchy
+            .submatrix_row_combinations_into_scratch(
+                &mut inverse,
+                &mut combinations,
+                &rows,
+                &cols,
+                &[1, 3],
+                &mut scratch,
+            )
+            .unwrap_err(),
+        repeated_row
+    );
+    assert_untouched(&inverse, &combinations);
+    assert_eq!(
+        cauchy
+            .submatrix_column_coefficients_into_scratch(
+                &mut inverse,
+                &mut coefficients,
+                &cols,
+                &rows,
+                &[1, 4],
+                &mut scratch,
+            )
+            .unwrap_err(),
+        repeated_col
+    );
+    assert_untouched(&inverse, &coefficients);
+}
+
+/// Writes the inverse of a scaled square submatrix and the weights that
+/// express other rows over it, checking every weight row by multiplication.
+fn check_submatrix_row_combinations<F: FieldBuffer>(
+    cauchy: &Cauchy<F>,
+    base_rows: &[usize],
+    base_cols: &[usize],
+    extra_rows: &[usize],
+    unit_at: (usize, usize),
+) {
+    let k = base_rows.len();
+    let mut inverse = vec![Elem::<F>::ZERO; k * k];
+    let mut combinations = vec![Elem::<F>::ZERO; extra_rows.len() * k];
+    let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(k)];
+    cauchy
+        .submatrix_row_combinations_into_scratch(
+            &mut inverse,
+            &mut combinations,
+            base_rows,
+            base_cols,
+            extra_rows,
+            &mut scratch,
+        )
+        .expect("distinct base positions");
+
+    let mut expected_inverse = vec![Elem::<F>::ZERO; k * k];
+    cauchy
+        .submatrix_inverse_into_scratch(&mut expected_inverse, base_rows, base_cols, &mut scratch)
+        .expect("distinct base positions");
+    assert_eq!(inverse, expected_inverse);
+
+    // Σ_i w_i · G[I_i, J_j] reconstructs G[z, J_j].
+    for (p, &z) in extra_rows.iter().enumerate() {
+        for &jc in base_cols {
+            let reconstructed = (0..k).fold(Elem::<F>::ZERO, |acc, i| {
+                acc.add(combinations[p * k + i].mul(cauchy.coefficient(base_rows[i], jc)))
+            });
+            assert_eq!(
+                reconstructed,
+                cauchy.coefficient(z, jc),
+                "row combination {p} must reconstruct G[{z}, {jc}]"
+            );
+        }
+    }
+    let (p, a) = unit_at;
+    for i in 0..k {
+        let want = if i == a {
+            Elem::<F>::ONE
+        } else {
+            Elem::<F>::ZERO
+        };
+        assert_eq!(combinations[p * k + i], want, "unit vector at ({p},{i})");
+    }
+}
+
+/// Row combinations of a scaled submatrix: repeated extra rows, and an extra
+/// row that is a base row yielding its unit vector.
+#[test]
+fn cauchy_submatrix_row_combinations_match_multiply() {
+    let binary = scaled_cauchy::<Gf8B>(&[1, 3, 5, 7, 9], &[2, 4, 6, 8, 10, 12], 11);
+    check_submatrix_row_combinations(&binary, &[3, 0, 4], &[5, 1, 2], &[1, 4, 1], (1, 2));
+    let mersenne = scaled_cauchy::<Mersenne31>(
+        &[5, 70_000, 123, 1_000, 2_000_000_000],
+        &[9, 654_321, 7, 42, 1_000_003, 3],
+        23,
+    );
+    check_submatrix_row_combinations(&mersenne, &[1, 3], &[2, 5], &[4, 3, 0], (1, 1));
+    let goldilocks = scaled_cauchy::<Goldilocks>(
+        &[12, 34, 56, 78, 90],
+        &[1_000_003, 2_000_003, 3_000_003, 17, 29, 41],
+        37,
+    );
+    check_submatrix_row_combinations(
+        &goldilocks,
+        &[3, 1, 4, 0],
+        &[4, 0, 3, 1],
+        &[2, 0, 2],
+        (1, 3),
+    );
+}
+
+/// Writes the inverse of a scaled square submatrix and its products with
+/// other columns, checking every coefficient row by multiplication.
+fn check_submatrix_column_coefficients<F: FieldBuffer>(
+    cauchy: &Cauchy<F>,
+    base_rows: &[usize],
+    base_cols: &[usize],
+    extra_cols: &[usize],
+    unit_at: (usize, usize),
+) {
+    let k = base_rows.len();
+    let mut inverse = vec![Elem::<F>::ZERO; k * k];
+    let mut coefficients = vec![Elem::<F>::ZERO; extra_cols.len() * k];
+    let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(k)];
+    cauchy
+        .submatrix_column_coefficients_into_scratch(
+            &mut inverse,
+            &mut coefficients,
+            base_rows,
+            base_cols,
+            extra_cols,
+            &mut scratch,
+        )
+        .expect("distinct base positions");
+
+    let mut expected_inverse = vec![Elem::<F>::ZERO; k * k];
+    cauchy
+        .submatrix_inverse_into_scratch(&mut expected_inverse, base_rows, base_cols, &mut scratch)
+        .expect("distinct base positions");
+    assert_eq!(inverse, expected_inverse);
+
+    // Σ_j c_j · G[I_i, J_j] reconstructs G[I_i, z].
+    for (t, &z) in extra_cols.iter().enumerate() {
+        for &ir in base_rows {
+            let reconstructed = (0..k).fold(Elem::<F>::ZERO, |acc, j| {
+                acc.add(coefficients[t * k + j].mul(cauchy.coefficient(ir, base_cols[j])))
+            });
+            assert_eq!(
+                reconstructed,
+                cauchy.coefficient(ir, z),
+                "column coefficients {t} must reconstruct G[{ir}, {z}]"
+            );
+        }
+    }
+    let (t, b) = unit_at;
+    for j in 0..k {
+        let want = if j == b {
+            Elem::<F>::ONE
+        } else {
+            Elem::<F>::ZERO
+        };
+        assert_eq!(coefficients[t * k + j], want, "unit vector at ({t},{j})");
+    }
+}
+
+/// Column coefficients of a scaled submatrix: repeated extra columns, and
+/// an extra column that is a base column yielding its unit vector.
+#[test]
+fn cauchy_submatrix_column_coefficients_match_multiply() {
+    let binary = scaled_cauchy::<Gf8B>(&[1, 3, 5, 7, 9], &[2, 4, 6, 8, 10, 12], 11);
+    check_submatrix_column_coefficients(&binary, &[3, 0, 4], &[5, 1, 2], &[0, 2, 0], (1, 2));
+    let mersenne = scaled_cauchy::<Mersenne31>(
+        &[5, 70_000, 123, 1_000, 2_000_000_000],
+        &[9, 654_321, 7, 42, 1_000_003, 3],
+        23,
+    );
+    check_submatrix_column_coefficients(&mersenne, &[1, 3], &[2, 5], &[4, 2, 0], (1, 0));
+    let goldilocks = scaled_cauchy::<Goldilocks>(
+        &[12, 34, 56, 78, 90],
+        &[1_000_003, 2_000_003, 3_000_003, 17, 29, 41],
+        37,
+    );
+    check_submatrix_column_coefficients(
+        &goldilocks,
+        &[3, 1, 4, 0],
+        &[4, 0, 3, 1],
+        &[2, 1, 2],
+        (1, 3),
+    );
+}
+
+/// The submatrix forms panic, naming the operation and the offending
+/// operand, on every shape and bounds violation.
+#[test]
+#[should_panic(expected = "cauchy submatrix_inverse_into_scratch: requires a square selection")]
+fn submatrix_inverse_rejects_non_square_selection() {
+    let cauchy = Cauchy::<Gf8B>::indexed(4, 5).unwrap();
+    let _ = cauchy.submatrix_inverse_into_scratch(
+        &mut [Elem::<Gf8B>::ZERO; 9],
+        &[0, 1, 2],
+        &[0, 1],
+        &mut cauchy_scratch::<Gf8B>(3),
+    );
+}
+
+#[test]
+#[should_panic(expected = "cauchy submatrix_inverse_into_scratch: base_rows")]
+fn submatrix_inverse_rejects_out_of_bounds_row() {
+    let cauchy = Cauchy::<Gf8B>::indexed(4, 5).unwrap();
+    let _ = cauchy.submatrix_inverse_into_scratch(
+        &mut [Elem::<Gf8B>::ZERO; 1],
+        &[4],
+        &[0],
+        &mut cauchy_scratch::<Gf8B>(1),
+    );
+}
+
+#[test]
+#[should_panic(expected = "cauchy submatrix_inverse_into_scratch: base_cols")]
+fn submatrix_inverse_rejects_out_of_bounds_col() {
+    let cauchy = Cauchy::<Gf8B>::indexed(4, 5).unwrap();
+    let _ = cauchy.submatrix_inverse_into_scratch(
+        &mut [Elem::<Gf8B>::ZERO; 1],
+        &[0],
+        &[5],
+        &mut cauchy_scratch::<Gf8B>(1),
+    );
+}
+
+#[test]
+#[should_panic(expected = "cauchy submatrix_inverse_into_scratch: inverse")]
+fn submatrix_inverse_rejects_short_output() {
+    let cauchy = Cauchy::<Gf8B>::indexed(4, 5).unwrap();
+    let _ = cauchy.submatrix_inverse_into_scratch(
+        &mut [Elem::<Gf8B>::ZERO; 8],
+        &[0, 1, 2, 3],
+        &[0, 1, 2, 3],
+        &mut cauchy_scratch::<Gf8B>(4),
+    );
+}
+
+#[test]
+#[should_panic(expected = "cauchy submatrix_inverse_into_scratch: scratch")]
+fn submatrix_inverse_rejects_short_scratch() {
+    let cauchy = Cauchy::<Gf8B>::indexed(4, 5).unwrap();
+    let _ = cauchy.submatrix_inverse_into_scratch(
+        &mut [Elem::<Gf8B>::ZERO; 16],
+        &[0, 1, 2, 3],
+        &[0, 1, 2, 3],
+        &mut [Elem::<Gf8B>::ZERO; 17],
+    );
+}
+
+#[test]
+#[should_panic(expected = "cauchy submatrix_row_combinations_into_scratch: extra_rows")]
+fn submatrix_row_combinations_reject_out_of_bounds_extra_row() {
+    let cauchy = Cauchy::<Gf8B>::indexed(4, 5).unwrap();
+    let _ = cauchy.submatrix_row_combinations_into_scratch(
+        &mut [Elem::<Gf8B>::ZERO; 16],
+        &mut [Elem::<Gf8B>::ZERO; 8],
+        &[0, 1, 2, 3],
+        &[0, 1, 2, 3],
+        &[0, 4],
+        &mut cauchy_scratch::<Gf8B>(4),
+    );
+}
+
+#[test]
+#[should_panic(expected = "cauchy submatrix_row_combinations_into_scratch: row_combinations")]
+fn submatrix_row_combinations_rejects_short_fused_output() {
+    let cauchy = Cauchy::<Gf8B>::indexed(4, 5).unwrap();
+    let _ = cauchy.submatrix_row_combinations_into_scratch(
+        &mut [Elem::<Gf8B>::ZERO; 16],
+        &mut [Elem::<Gf8B>::ZERO; 6],
+        &[0, 1, 2, 3],
+        &[0, 1, 2, 3],
+        &[0, 1],
+        &mut cauchy_scratch::<Gf8B>(4),
+    );
+}
+
+#[test]
+#[should_panic(expected = "cauchy submatrix_column_coefficients_into_scratch: extra_cols")]
+fn submatrix_column_coefficients_reject_out_of_bounds_extra_col() {
+    let cauchy = Cauchy::<Gf8B>::indexed(4, 5).unwrap();
+    let _ = cauchy.submatrix_column_coefficients_into_scratch(
+        &mut [Elem::<Gf8B>::ZERO; 16],
+        &mut [Elem::<Gf8B>::ZERO; 8],
+        &[0, 1, 2, 3],
+        &[0, 1, 2, 3],
+        &[0, 5],
+        &mut cauchy_scratch::<Gf8B>(4),
+    );
+}
+
+#[test]
+#[should_panic(expected = "cauchy submatrix_column_coefficients_into_scratch: col_coefficients")]
+fn submatrix_column_coefficients_rejects_long_fused_output() {
+    let cauchy = Cauchy::<Gf8B>::indexed(4, 5).unwrap();
+    let _ = cauchy.submatrix_column_coefficients_into_scratch(
+        &mut [Elem::<Gf8B>::ZERO; 16],
+        &mut [Elem::<Gf8B>::ZERO; 9],
+        &[0, 1, 2, 3],
+        &[0, 1, 2, 3],
+        &[0, 1],
+        &mut cauchy_scratch::<Gf8B>(4),
+    );
+}
+
+/// An empty base selection with nonempty extra positions is a clean `Ok`:
+/// the inverse and every fused row are empty, and the batched cores must not
+/// peel denominators through an empty destination. Both dispatch strategies
+/// run the same guard.
+#[test]
+fn cauchy_submatrix_fused_forms_accept_an_empty_selection_with_extras() {
+    fn check<F: FieldBuffer>() {
+        let cauchy = Cauchy::<F>::indexed(3, 3).expect("within the field order");
+        let mut scratch = cauchy_scratch::<F>(0);
+        let mut inverse: [Elem<F>; 0] = [];
+        let mut fused: [Elem<F>; 0] = [];
+        cauchy
+            .submatrix_row_combinations_into_scratch(
+                &mut inverse,
+                &mut fused,
+                &[],
+                &[],
+                &[1, 2],
+                &mut scratch,
+            )
+            .expect("an empty selection has no positions to collide");
+        cauchy
+            .submatrix_column_coefficients_into_scratch(
+                &mut inverse,
+                &mut fused,
+                &[],
+                &[],
+                &[0, 2],
+                &mut scratch,
+            )
+            .expect("an empty selection has no positions to collide");
+    }
+    check::<Gf8B>();
+    check::<Mersenne31>();
+}
+
+/// Dirt for a destination: nonzero elements that differ between two offsets
+/// at every position. A destination written under both offsets and agreeing
+/// with a zeroed run has had every entry overwritten.
+fn dirt<F: FieldBuffer>(len: usize, offset: u64) -> Vec<Elem<F>> {
+    (0..len).map(|i| elem::<F>(i as u64 + offset)).collect()
+}
+
+/// Runs `form` on a zeroed destination and under two dirt patterns, requiring
+/// the three results to agree and each dirt pattern to reach a written entry.
+fn writes_every_entry<F: FieldBuffer>(
+    name: &str,
+    lens: &[usize],
+    mut form: impl FnMut(&mut [&mut [Elem<F>]]),
+) {
+    let mut run = |buffers: &mut [Vec<Elem<F>>]| {
+        let mut slices: Vec<&mut [Elem<F>]> = buffers.iter_mut().map(Vec::as_mut_slice).collect();
+        form(&mut slices);
+    };
+    let mut clean: Vec<Vec<Elem<F>>> = lens.iter().map(|&len| vec![Elem::<F>::ZERO; len]).collect();
+    run(&mut clean);
+    for offset in [1u64, 2] {
+        let mut dirty: Vec<Vec<Elem<F>>> = lens.iter().map(|&len| dirt(len, offset)).collect();
+        run(&mut dirty);
+        for (buffer, expected) in dirty.iter().zip(&clean) {
+            assert_eq!(
+                buffer, expected,
+                "{name}: dirt pattern {offset} survived at an entry"
+            );
+        }
+    }
+}
+
+/// The dense-matrix form of [`writes_every_entry`].
+fn writes_every_matrix_entry<F: FieldBuffer>(
+    name: &str,
+    rows: usize,
+    cols: usize,
+    mut form: impl FnMut(&mut Matrix<F>),
+) {
+    let mut clean = Matrix::<F>::zeros(rows, cols).expect("matrix fits");
+    form(&mut clean);
+    for offset in [1u64, 2] {
+        let mut dirty = Matrix::<F>::zeros(rows, cols).expect("matrix fits");
+        for i in 0..rows {
+            for j in 0..cols {
+                dirty.set(i, j, elem::<F>((i * cols + j) as u64 + offset));
+            }
+        }
+        form(&mut dirty);
+        for i in 0..rows {
+            for j in 0..cols {
+                assert_eq!(dirty.get(i, j), clean.get(i, j), "{name}: ({i}, {j})");
+            }
+        }
+    }
+}
+
+/// Every output-writing form overwrites a dirty destination completely,
+/// over the elementwise and the batched strategy alike: nothing written
+/// depends on what the destination held.
+#[test]
+fn destinations_are_fully_overwritten() {
+    fn check<F: FieldBuffer>() {
+        let cauchy = scaled_cauchy::<F>(&[1, 3, 5, 7, 9], &[2, 4, 6, 8, 10, 12], 11);
+        let square = Cauchy::<F>::indexed(3, 3).expect("within the field order");
+        let (x, y) = (square.row_points().to_vec(), square.col_points().to_vec());
+        let z: Vec<_> = [10u64, 11].iter().map(|&i| elem::<F>(i)).collect();
+        let (rows, cols, extra_rows, extra_cols) = (
+            &[3usize, 0, 4][..],
+            &[5usize, 1, 2][..],
+            &[1usize, 2][..],
+            &[0usize, 3][..],
+        );
+        let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(5)];
+        let vandermonde =
+            Vandermonde::<F>::from_points(&(0..4u64).map(elem::<F>).collect::<Vec<_>>())
+                .expect("distinct points");
+
+        writes_every_entry::<F>("cauchy materialize_into", &[30], |buffers| {
+            let [out] = buffers else {
+                unreachable!("destination count")
+            };
+            cauchy.materialize_into(out)
+        });
+        writes_every_matrix_entry::<F>("cauchy materialize_into_matrix", 5, 6, |out| {
+            cauchy.materialize_into_matrix(out)
+        });
+        writes_every_entry::<F>("cauchy inverse_into_scratch", &[9], |buffers| {
+            let [out] = buffers else {
+                unreachable!("destination count")
+            };
+            square
+                .inverse_into_scratch(out, &mut scratch)
+                .expect("square matrix")
+        });
+        writes_every_matrix_entry::<F>("cauchy inverse_into_matrix_scratch", 3, 3, |out| {
+            square
+                .inverse_into_matrix_scratch(out, &mut scratch)
+                .expect("square matrix")
+        });
+        writes_every_entry::<F>("cauchy_inverse_into_scratch", &[9], |buffers| {
+            let [inverse] = buffers else {
+                unreachable!("destination count")
+            };
+            structmat::cauchy_inverse_into_scratch(inverse, &x, &y, &mut scratch)
+                .expect("disjoint point sets")
+        });
+        writes_every_entry::<F>(
+            "cauchy_inverse_coefficients_into_scratch",
+            &[9, 6],
+            |buffers| {
+                let [inverse, fused] = buffers else {
+                    unreachable!("destination count")
+                };
+                cauchy_inverse_coefficients_into_scratch(inverse, fused, &x, &y, &z, &mut scratch)
+                    .expect("extra columns avoid the row set")
+            },
+        );
+        writes_every_entry::<F>("cauchy_row_combinations_into_scratch", &[9, 6], |buffers| {
+            let [inverse, combinations] = buffers else {
+                unreachable!("destination count")
+            };
+            cauchy_row_combinations_into_scratch(inverse, combinations, &x, &y, &z, &mut scratch)
+                .expect("extra rows avoid the column set")
+        });
+        writes_every_entry::<F>("cauchy submatrix_inverse_into_scratch", &[9], |buffers| {
+            let [inverse] = buffers else {
+                unreachable!("destination count")
+            };
+            cauchy
+                .submatrix_inverse_into_scratch(inverse, rows, cols, &mut scratch)
+                .expect("distinct positions")
+        });
+        writes_every_entry::<F>(
+            "cauchy submatrix_row_combinations_into_scratch",
+            &[9, 6],
+            |buffers| {
+                let [inverse, combinations] = buffers else {
+                    unreachable!("destination count")
+                };
+                cauchy
+                    .submatrix_row_combinations_into_scratch(
+                        inverse,
+                        combinations,
+                        rows,
+                        cols,
+                        extra_rows,
+                        &mut scratch,
+                    )
+                    .expect("distinct positions")
+            },
+        );
+        writes_every_entry::<F>(
+            "cauchy submatrix_column_coefficients_into_scratch",
+            &[9, 6],
+            |buffers| {
+                let [inverse, coefficients] = buffers else {
+                    unreachable!("destination count")
+                };
+                cauchy
+                    .submatrix_column_coefficients_into_scratch(
+                        inverse,
+                        coefficients,
+                        rows,
+                        cols,
+                        extra_cols,
+                        &mut scratch,
+                    )
+                    .expect("distinct positions")
+            },
+        );
+        writes_every_entry::<F>("vandermonde materialize_into", &[16], |buffers| {
+            let [out] = buffers else {
+                unreachable!("destination count")
+            };
+            vandermonde.materialize_into(out)
+        });
+        writes_every_matrix_entry::<F>("vandermonde materialize_into_matrix", 4, 4, |out| {
+            vandermonde.materialize_into_matrix(out)
+        });
+        writes_every_entry::<F>("vandermonde inverse_into", &[16], |buffers| {
+            let [out] = buffers else {
+                unreachable!("destination count")
+            };
+            vandermonde.inverse_into(out)
+        });
+        writes_every_matrix_entry::<F>("vandermonde inverse_into_matrix", 4, 4, |out| {
+            vandermonde.inverse_into_matrix(out)
+        });
+    }
+    check::<Gf8B>();
+    check::<Mersenne31>();
+}
+
+/// One scratch buffer, sized for the largest selection and reused across
+/// selections whose order and point sets change, serves every scratch form:
+/// each result equals the one written through a fresh exact buffer, the
+/// inverse inverts the raw entries it was built from, and the fused outputs
+/// satisfy their defining equations against those raw entries.
+#[test]
+fn scratch_is_reused_across_changing_selections() {
+    fn check<F: FieldBuffer>() {
+        const MAX_K: usize = 5;
+        let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(MAX_K)];
+        let stain = |scratch: &mut [Elem<F>]| scratch.fill(elem::<F>(0x5A));
+        let fresh = |k: usize| vec![Elem::<F>::ZERO; cauchy_scratch_len(k)];
+
+        // The descriptor forms over a 5 × 6 scaled matrix.
+        let cauchy = scaled_cauchy::<F>(&[1, 3, 5, 7, 9], &[2, 4, 6, 8, 10, 12], 11);
+        type Selection = (
+            &'static [usize],
+            &'static [usize],
+            &'static [usize],
+            &'static [usize],
+        );
+        let selections: &[Selection] = &[
+            (&[4, 0, 2, 1, 3], &[5, 1, 3, 0, 2], &[1], &[4]),
+            (&[3], &[2], &[0, 2, 4], &[1, 3]),
+            (&[1, 4], &[3, 0], &[0, 2], &[5]),
+            (&[2, 0, 4, 3], &[1, 5, 2, 4], &[], &[]),
+            (&[], &[], &[1, 2], &[0, 3]),
+        ];
+        for &(rows, cols, extra_rows, extra_cols) in selections {
+            let k = rows.len();
+            let mut inverse = vec![Elem::<F>::ZERO; k * k];
+            let mut combinations = vec![Elem::<F>::ZERO; extra_rows.len() * k];
+            let mut coefficients = vec![Elem::<F>::ZERO; extra_cols.len() * k];
+            let mut expected_inverse = inverse.clone();
+            let mut expected_combinations = combinations.clone();
+            let mut expected_coefficients = coefficients.clone();
+            stain(&mut scratch);
+            cauchy
+                .submatrix_inverse_into_scratch(&mut inverse, rows, cols, &mut scratch)
+                .expect("distinct positions");
+            cauchy
+                .submatrix_row_combinations_into_scratch(
+                    &mut inverse,
+                    &mut combinations,
+                    rows,
+                    cols,
+                    extra_rows,
+                    &mut scratch,
+                )
+                .expect("distinct positions");
+            cauchy
+                .submatrix_column_coefficients_into_scratch(
+                    &mut inverse,
+                    &mut coefficients,
+                    rows,
+                    cols,
+                    extra_cols,
+                    &mut scratch,
+                )
+                .expect("distinct positions");
+            cauchy
+                .submatrix_inverse_into_scratch(&mut expected_inverse, rows, cols, &mut fresh(k))
+                .expect("distinct positions");
+            cauchy
+                .submatrix_row_combinations_into_scratch(
+                    &mut expected_inverse,
+                    &mut expected_combinations,
+                    rows,
+                    cols,
+                    extra_rows,
+                    &mut fresh(k),
+                )
+                .expect("distinct positions");
+            cauchy
+                .submatrix_column_coefficients_into_scratch(
+                    &mut expected_inverse,
+                    &mut expected_coefficients,
+                    rows,
+                    cols,
+                    extra_cols,
+                    &mut fresh(k),
+                )
+                .expect("distinct positions");
+            assert_eq!(inverse, expected_inverse, "rows {rows:?}, cols {cols:?}");
+            assert_eq!(combinations, expected_combinations);
+            assert_eq!(coefficients, expected_coefficients);
+            for a in 0..k {
+                for b in 0..k {
+                    let product = (0..k).fold(Elem::<F>::ZERO, |acc, j| {
+                        acc.add(inverse[a * k + j].mul(cauchy.coefficient(rows[j], cols[b])))
+                    });
+                    let want = if a == b {
+                        Elem::<F>::ONE
+                    } else {
+                        Elem::<F>::ZERO
+                    };
+                    assert_eq!(product, want, "G[I, J]⁻¹ · G[I, J] at ({a}, {b})");
+                }
+            }
+        }
+
+        // The slice-level cores over changing point sets drawn from one pool.
+        let pool: Vec<Elem<F>> = (0..12u64).map(elem::<F>).collect();
+        for k in 0..=MAX_K {
+            let (x, y) = (&pool[..k], &pool[6..6 + k]);
+            let (extra, extra_rows) = (&pool[k..6], &pool[6 + k..]);
+            let mut inverse = vec![Elem::<F>::ZERO; k * k];
+            let mut fused = vec![Elem::<F>::ZERO; extra.len() * k];
+            let mut combinations = vec![Elem::<F>::ZERO; extra_rows.len() * k];
+            stain(&mut scratch);
+            structmat::cauchy_inverse_into_scratch(&mut inverse, x, y, &mut scratch)
+                .expect("disjoint point sets");
+            cauchy_inverse_coefficients_into_scratch(
+                &mut inverse,
+                &mut fused,
+                x,
+                y,
+                extra,
+                &mut scratch,
+            )
+            .expect("extra columns avoid the row set");
+            cauchy_row_combinations_into_scratch(
+                &mut inverse,
+                &mut combinations,
+                x,
+                y,
+                extra_rows,
+                &mut scratch,
+            )
+            .expect("extra rows avoid the column set");
+            for row in 0..k {
+                for col in 0..k {
+                    let product = (0..k).fold(Elem::<F>::ZERO, |acc, i| {
+                        acc.add(x[row].sub(y[i]).inv().mul(inverse[i * k + col]))
+                    });
+                    let want = if row == col {
+                        Elem::<F>::ONE
+                    } else {
+                        Elem::<F>::ZERO
+                    };
+                    assert_eq!(product, want, "C · C⁻¹ at ({row}, {col}), k = {k}");
+                }
+            }
+            // The fused outputs against their defining equations, every
+            // entry taken from the raw form `1/(x_i − y_j)`.
+            for (p, &z) in extra.iter().enumerate() {
+                for row in 0..k {
+                    let solved = (0..k).fold(Elem::<F>::ZERO, |acc, i| {
+                        acc.add(x[row].sub(y[i]).inv().mul(fused[p * k + i]))
+                    });
+                    assert_eq!(
+                        solved,
+                        x[row].sub(z).inv(),
+                        "A · w = c(z) at (row {row}, extra {p}), k = {k}"
+                    );
+                }
+            }
+            for (p, &z) in extra_rows.iter().enumerate() {
+                for col in 0..k {
+                    let extended = (0..k).fold(Elem::<F>::ZERO, |acc, i| {
+                        acc.add(combinations[p * k + i].mul(x[i].sub(y[col]).inv()))
+                    });
+                    assert_eq!(
+                        extended,
+                        z.sub(y[col]).inv(),
+                        "w · A = C[z, J] at (col {col}, extra {p}), k = {k}"
+                    );
+                }
+            }
+        }
+    }
+    check::<Gf8B>();
+    check::<Mersenne31>();
 }
