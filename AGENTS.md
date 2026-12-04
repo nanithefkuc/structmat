@@ -15,7 +15,7 @@
 2. **No `unsafe`.** Forbidden at the crate root. Vector kernels come from
    `fgf` through `gfm`.
 3. **Three dependencies, registry-pinned.** `fgf`, `gfm`, `poly-ring` at
-   exact registry versions (`=4.2.1`, `=2.1.1`, `=2.1.0`); `fgf`'s pin is the
+   exact registry versions (`=4.3.0`, `=2.2.0`, `=2.1.1`); `fgf`'s pin is the
    version `gfm` and `poly-ring` require, so the graph resolves one copy.
    `poly-ring` is taken with `default-features = false`, which leaves its
    optional `fft` feature off, so `butterfly-fft` is in no build graph. Its
@@ -93,8 +93,8 @@ the umbrella's residue classes.
 
 ## Working here
 
-- Edition 2024, MSRV 1.93 — the dependency floor: `fgf` 4.2.1, `gfm` 2.1.1,
-  and `poly-ring` 2.1.0 all require it. No toolchain pin; `just msrv`
+- Edition 2024, MSRV 1.93 — the dependency floor: `fgf` 4.3.0, `gfm` 2.2.0,
+  and `poly-ring` 2.1.1 all require it. No toolchain pin; `just msrv`
   selects `+1.93` from `crate.just`.
 - Features: `default = ["std"]`, forwarding `std` to `fgf`, `gfm`, and
   `poly-ring`; `internals` exposes this crate's unstable surface (never

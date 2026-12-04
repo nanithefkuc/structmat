@@ -62,6 +62,10 @@ All notable changes to this project are documented here. The format follows
   - There is no `simd` feature: the crate is scalar-only, with no kernels
     and no dispatch surface.
 - Dependency pins: `fgf` types are part of this crate's public API, so the
-  dependencies are pinned to exact registry versions — `fgf =4.2.1`,
-  `gfm =2.1.1`, and `poly-ring =2.1.0` — and one `fgf` resolves in every
+  dependencies are pinned to exact registry versions — `fgf =4.3.0`,
+  `gfm =2.2.0`, and `poly-ring =2.1.1` — and one `fgf` resolves in every
   graph. To build against `structmat`, pin the same versions.
+- The batch-inversion cores route their inversions through
+  `fgf::ops::batch_invert_assign_scratch`; results and scratch requirements
+  are unchanged.
+- The package no longer sets `publish = false` and ships through crates.io.

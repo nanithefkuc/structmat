@@ -164,11 +164,11 @@ impl<F: FieldBuffer> Vandermonde<F> {
             (n, n),
             "vandermonde materialize_into_matrix: output shape mismatch"
         );
-        for i in 0..n {
+        for (i, &point) in self.points.iter().enumerate() {
             let mut power = Elem::<F>::ONE;
             for j in 0..n {
                 out.set(i, j, power);
-                power = power.mul(self.points[i]);
+                power = power.mul(point);
             }
         }
     }

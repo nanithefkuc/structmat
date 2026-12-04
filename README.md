@@ -92,22 +92,22 @@ return `Result` document `# Errors`; panicking operations document
 
 ## Usage
 
-The MSRV is Rust 1.93. `structmat` is distributed through git; its
+The MSRV is Rust 1.93. `structmat` is published through crates.io; its
 dependencies are pinned to exact registry versions, so the graph resolves one
 copy of each.
 
 ```toml
 [dependencies]
-structmat = { git = "https://github.com/nanithefkuc/structmat", tag = "v1.0.0" }
-fgf = "=4.2.1"
+structmat = "=1.0.0"
+fgf = "=4.3.0"
 ```
 
 For a `no_std` build, drop the default features:
 
 ```toml
 [dependencies]
-structmat = { git = "https://github.com/nanithefkuc/structmat", tag = "v1.0.0", default-features = false }
-fgf = "=4.2.1"
+structmat = { version = "=1.0.0", default-features = false }
+fgf = "=4.3.0"
 ```
 
 ### Features

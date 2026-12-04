@@ -41,12 +41,15 @@
 //!
 //! Each core selects its inversion strategy by field order, monomorphized
 //! per field type: at or below 256 elements, the elementwise
-//! [`FieldElem::inv`] per entry; above, Montgomery batch inversion — one
-//! inversion serves every inverse of a product list, and the remaining
-//! products are peeled off a running suffix. Both strategies write
-//! bit-for-bit the same values. The selection threshold is a measured
-//! decision; its record is this crate's `BENCHMARKS.md`.
+//! [`FieldElem::inv`] per entry; above, Montgomery batch inversion through
+//! [`batch_invert_assign_scratch`] — one inversion serves every inverse of a
+//! product list. The two cores whose destination layout stages the exclusive
+//! prefix products in place — the `k²` emission and the fused rows — keep
+//! their own pass over a running suffix. Both strategies write bit-for-bit
+//! the same values. The selection threshold is a measured decision; its
+//! record is this crate's `BENCHMARKS.md`.
 
+use fgf::ops::batch_invert_assign_scratch;
 use fgf::{Elem, Field, FieldElem};
 
 use crate::{CollisionAxis, CollisionError};
@@ -769,11 +772,11 @@ where
 /// Computes the Lagrange factor pairs with a constant number of inversions.
 ///
 /// Writes the same `R_i` and `C_j` as [`lagrange_factors`] into `factors`
-/// (at least `2 * k` long), using `prefix` (at least `2 * k + 1` long) for
-/// the batch inversion. The within-set products `A'(x_i)` and `B'(y_j)` are
-/// formed and checked first, inverted together through one prefix-product
-/// pass and one inversion, then multiplied by the cross products, of which
-/// the row products are checked in a second pass — the column products
+/// (at least `2 * k` long), using `prefix` (at least `2 * k` long) as the
+/// workspace of [`batch_invert_assign_scratch`]. The within-set products
+/// `A'(x_i)` and `B'(y_j)` are formed and checked first, inverted together
+/// through one batch inversion, then multiplied by the cross products, of
+/// which the row products are checked in a second pass — the column products
 /// cannot vanish once the row pass has returned, as in [`lagrange_factors`].
 /// An input carrying both a within-set repeat and a cross-set collision
 /// reports the within-set repeat, where [`lagrange_factors`] reports
@@ -791,7 +794,9 @@ where
     R: Fn(usize) -> Elem<F>,
     C: Fn(usize) -> Elem<F>,
 {
-    let prefix = &mut prefix[..=2 * k];
+    // The reslice keeps the batch form's write set at the `2k` within-set
+    // products.
+    let factors = &mut factors[..2 * k];
 
     // The within-set products, each checked with `is_zero`.
     let (row_factors, col_factors) = factors.split_at_mut(k);
@@ -827,19 +832,11 @@ where
         *col_factor = within;
     }
 
-    // Montgomery batch inversion of the `2k` within-set products: `prefix[p]`
-    // excludes `factors[p]`, and the running suffix inverse supplies the rest.
-    let mut total = Elem::<F>::ONE;
-    for (p, &value) in factors.iter().enumerate() {
-        prefix[p] = total;
-        total = total.mul(value);
-    }
-    let mut suffix_inverse = total.inv();
-    for p in (0..2 * k).rev() {
-        let value = factors[p];
-        factors[p] = suffix_inverse.mul(prefix[p]);
-        suffix_inverse = suffix_inverse.mul(value);
-    }
+    // Batch inversion of the `2k` within-set products through `fgf`'s batch
+    // form: one inversion serves the whole batch. Every product is nonzero —
+    // each was checked above — so the form writes exactly the per-entry
+    // inverses.
+    batch_invert_assign_scratch::<F>(factors, prefix);
 
     // The cross products, each checked with `is_zero`, fold into the factors.
     let (row_factors, col_factors) = factors.split_at_mut(k);
@@ -876,9 +873,12 @@ where
 ///
 /// The forward pass stores, at each entry, the product of the differences
 /// before it; the single inversion of the full product then serves every
-/// entry, whose own difference is read back from the running suffix. Every
-/// difference is nonzero: the factor computation has validated each row
-/// point against the whole column set.
+/// entry, whose own difference is read back from the running suffix. The
+/// pass stays in place: the exclusive prefix products occupy the
+/// destination itself, where [`batch_invert_assign_scratch`] would need a
+/// `k²` workspace beside the values. Every difference is nonzero: the
+/// factor computation has validated each row point against the whole
+/// column set.
 pub(super) fn emit_inverse_batched<F, R, C>(
     k: usize,
     row: R,
@@ -913,11 +913,10 @@ pub(super) fn emit_inverse_batched<F, R, C>(
 }
 
 /// Emits `C⁻¹[j][i] = R_i · C_j / (y_j − x_i)` through a destination setter,
-/// batch-inverting each row's `k` differences through the prefix/suffix half
-/// of `rest`: the destination's layout is the caller's, so the exclusive
-/// prefix products occupy `rest[..k]` and the differences `rest[k..2k]`,
-/// each row's suffix inverse being peeled back through one inversion.
-/// `rest` must hold at least `2 * k` elements.
+/// batch-inverting each row's `k` differences through
+/// [`batch_invert_assign_scratch`]: the destination's layout is the caller's,
+/// so the differences occupy `rest[k..2k]` and the batch form's workspace
+/// `rest[..k]`. `rest` must hold at least `2 * k` elements.
 pub(super) fn emit_inverse_batched_rows<F, R, C, S>(
     k: usize,
     row: R,
@@ -932,20 +931,16 @@ pub(super) fn emit_inverse_batched_rows<F, R, C, S>(
     C: Fn(usize) -> Elem<F>,
     S: FnMut(usize, usize, Elem<F>),
 {
-    let (prefix, differences) = rest.split_at_mut(k);
+    let (workspace, differences) = rest.split_at_mut(k);
+    // `rest` may exceed `2 * k`; the row's buffers are exactly `k` each.
+    let differences = &mut differences[..k];
     for (j, &col_factor) in col_factors.iter().enumerate() {
         let y = col(j);
-        let mut total = Elem::<F>::ONE;
-        for i in 0..k {
-            let difference = y.sub(row(i));
-            prefix[i] = total;
-            total = total.mul(difference);
-            differences[i] = difference;
+        for (i, slot) in differences.iter_mut().enumerate() {
+            *slot = y.sub(row(i));
         }
-        let mut suffix_inverse = total.inv();
-        for i in (0..k).rev() {
-            let difference_inv = suffix_inverse.mul(prefix[i]);
-            suffix_inverse = suffix_inverse.mul(differences[i]);
+        batch_invert_assign_scratch::<F>(differences, workspace);
+        for (i, &difference_inv) in differences.iter().enumerate() {
             set(j, i, row_factors[i].mul(col_factor).mul(difference_inv));
         }
     }
