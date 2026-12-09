@@ -69,7 +69,7 @@ Time per call of the `vandermonde_inverse` group: the Lagrange closed form writi
 ## Measurement details
 
 Measurement method: Criterion 0.8.2, median time per call, pinned to
-`FEC_GOLDEN_CORE=0`, under `rustc 1.98.1`, at revision `903bba2`, harness
+`ETALE_CORE=0`, under `rustc 1.98.1`, at revision `903bba2`, harness
 `benches/cauchy_inverse.rs`, against `gfm =2.1.1` (`Ple::redecompose`) and
 `fgf =4.2.1`, on two hosts: Alder Lake (Linux 7.2.6) and Willow Cove
 (Linux 7.2.7).
