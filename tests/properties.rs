@@ -154,17 +154,21 @@ fn split<F: FieldBuffer>(k: usize, pool: &[u64]) -> Points<F> {
 
 /// `C · C⁻¹ = I` and `C⁻¹ · C = I` for arbitrary disjoint `(X, Y)` and
 /// nonzero multipliers, against the matrix built from the definition.
-fn check_two_sided_inverse<F: FieldBuffer>(k: usize, pool: &[u64]) {
+fn check_two_sided_inverse<F: FieldBuffer>(k: usize, pool: &[u64]) -> Result<(), TestCaseError> {
     let Points { x, y, r, s } = split::<F>(k, pool);
     let c = cauchy_matrix(&x, &y, &r, &s);
     let inverse = scaled_inverse(&x, &y, &r, &s);
     assert_identity(&multiply(&c, &inverse, k), k);
     assert_identity(&multiply(&inverse, &c, k), k);
+    Ok(())
 }
 
 /// `(D_r · C₀ · D_s)⁻¹ = D_s⁻¹ · C₀⁻¹ · D_r⁻¹`: the scaled inverse is the
 /// unscaled inverse divided by `s_j · r_i` at `(j, i)`.
-fn check_scaled_inverse_conjugates<F: FieldBuffer>(k: usize, pool: &[u64]) {
+fn check_scaled_inverse_conjugates<F: FieldBuffer>(
+    k: usize,
+    pool: &[u64],
+) -> Result<(), TestCaseError> {
     let Points { x, y, r, s } = split::<F>(k, pool);
     let unit = vec![Elem::<F>::ONE; k];
     let plain = scaled_inverse(&x, &y, &unit, &unit);
@@ -175,6 +179,7 @@ fn check_scaled_inverse_conjugates<F: FieldBuffer>(k: usize, pool: &[u64]) {
             assert_eq!(scaled[j * k + i], want, "scaled inverse at ({j}, {i})");
         }
     }
+    Ok(())
 }
 
 /// A scaled matrix on the indexed points of `rows × cols`, with multipliers
@@ -275,7 +280,7 @@ fn check_column_coefficients<F: FieldBuffer>(
 
 /// `V · V⁻¹ = I` and `V⁻¹ · V = I` for a Vandermonde on arbitrary distinct
 /// points, against the matrix `x_i^j` built from the definition.
-fn check_vandermonde<F: FieldBuffer>(pool: &[u64]) {
+fn check_vandermonde<F: FieldBuffer>(pool: &[u64]) -> Result<(), TestCaseError> {
     let n = 1 + pool[0] as usize % MAX_K;
     let points: Vec<Elem<F>> = pool[1..1 + n].iter().map(|&i| elem::<F>(i)).collect();
     let v: Vec<Elem<F>> = points
@@ -294,70 +299,70 @@ fn check_vandermonde<F: FieldBuffer>(pool: &[u64]) {
     vandermonde.inverse_into(&mut inverse);
     assert_identity(&multiply(&v, &inverse, n), n);
     assert_identity(&multiply(&inverse, &v, n), n);
+    Ok(())
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: 128,
-        rng_seed: RngSeed::Fixed(0x5720_C0DE),
-        ..ProptestConfig::default()
-    })]
-
-    #[test]
-    fn cauchy_two_sided_inverse_gf2_8(k in 1..=MAX_K, pool in gf8_pool()) {
-        check_two_sided_inverse::<Gf8B>(k, &pool);
-    }
-
-    #[test]
-    fn cauchy_two_sided_inverse_mersenne31(k in 1..=MAX_K, pool in mersenne_pool()) {
-        check_two_sided_inverse::<Mersenne31>(k, &pool);
-    }
-
-    #[test]
-    fn scaled_inverse_conjugates_gf2_8(k in 1..=MAX_K, pool in gf8_pool()) {
-        check_scaled_inverse_conjugates::<Gf8B>(k, &pool);
-    }
-
-    #[test]
-    fn scaled_inverse_conjugates_mersenne31(k in 1..=MAX_K, pool in mersenne_pool()) {
-        check_scaled_inverse_conjugates::<Mersenne31>(k, &pool);
-    }
-
-    #[test]
-    fn row_combinations_reconstruct_generator_rows_gf2_8(
-        k in 1..=MAX_K, rows in index_pool(4 * MAX_K + 2), cols in index_pool(2 * MAX_K),
-    ) {
-        check_row_combinations::<Gf8B>(k, &rows, &cols)?;
-    }
-
-    #[test]
-    fn row_combinations_reconstruct_generator_rows_mersenne31(
-        k in 1..=MAX_K, rows in index_pool(4 * MAX_K + 2), cols in index_pool(2 * MAX_K),
-    ) {
-        check_row_combinations::<Mersenne31>(k, &rows, &cols)?;
-    }
-
-    #[test]
-    fn column_coefficients_reconstruct_generator_columns_gf2_8(
-        k in 1..=MAX_K, rows in index_pool(MAX_K + 1), cols in index_pool(4 * MAX_K + 2),
-    ) {
-        check_column_coefficients::<Gf8B>(k, &rows, &cols)?;
-    }
-
-    #[test]
-    fn column_coefficients_reconstruct_generator_columns_mersenne31(
-        k in 1..=MAX_K, rows in index_pool(MAX_K + 1), cols in index_pool(4 * MAX_K + 2),
-    ) {
-        check_column_coefficients::<Mersenne31>(k, &rows, &cols)?;
-    }
-
-    #[test]
-    fn vandermonde_two_sided_inverse_gf2_8(pool in gf8_pool()) {
-        check_vandermonde::<Gf8B>(&pool);
-    }
-
-    #[test]
-    fn vandermonde_two_sided_inverse_mersenne31(pool in mersenne_pool()) {
-        check_vandermonde::<Mersenne31>(&pool);
-    }
+/// Runs one invariant check against both field families: GF(2^8) with the
+/// byte-coded pool and `Mersenne31` with the residue pool. The config is
+/// the fixed-seed runner of the module doc; each field gets its own
+/// strategy bindings `gf8_params` / `m31_params` (binding the same names)
+/// and both pass `args` to the check.
+macro_rules! paired {
+    (
+        $check:ident,
+        $gf8:ident, ($($gf8_param:tt)*),
+        $m31:ident, ($($m31_param:tt)*),
+        ($($arg:tt)*)
+    ) => {
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 128,
+                rng_seed: RngSeed::Fixed(0x5720_C0DE),
+                ..ProptestConfig::default()
+            })]
+            #[test]
+            fn $gf8($($gf8_param)*) {
+                $check::<Gf8B>($($arg)*)?;
+            }
+            #[test]
+            fn $m31($($m31_param)*) {
+                $check::<Mersenne31>($($arg)*)?;
+            }
+        }
+    };
 }
+
+paired!(
+    check_two_sided_inverse,
+    cauchy_two_sided_inverse_gf2_8, (k in 1..=MAX_K, pool in gf8_pool()),
+    cauchy_two_sided_inverse_mersenne31, (k in 1..=MAX_K, pool in mersenne_pool()),
+    (k, &pool)
+);
+paired!(
+    check_scaled_inverse_conjugates,
+    scaled_inverse_conjugates_gf2_8, (k in 1..=MAX_K, pool in gf8_pool()),
+    scaled_inverse_conjugates_mersenne31, (k in 1..=MAX_K, pool in mersenne_pool()),
+    (k, &pool)
+);
+paired!(
+    check_row_combinations,
+    row_combinations_reconstruct_generator_rows_gf2_8,
+    (k in 1..=MAX_K, rows in index_pool(4 * MAX_K + 2), cols in index_pool(2 * MAX_K)),
+    row_combinations_reconstruct_generator_rows_mersenne31,
+    (k in 1..=MAX_K, rows in index_pool(4 * MAX_K + 2), cols in index_pool(2 * MAX_K)),
+    (k, &rows, &cols)
+);
+paired!(
+    check_column_coefficients,
+    column_coefficients_reconstruct_generator_columns_gf2_8,
+    (k in 1..=MAX_K, rows in index_pool(MAX_K + 1), cols in index_pool(4 * MAX_K + 2)),
+    column_coefficients_reconstruct_generator_columns_mersenne31,
+    (k in 1..=MAX_K, rows in index_pool(MAX_K + 1), cols in index_pool(4 * MAX_K + 2)),
+    (k, &rows, &cols)
+);
+paired!(
+    check_vandermonde,
+    vandermonde_two_sided_inverse_gf2_8, (pool in gf8_pool()),
+    vandermonde_two_sided_inverse_mersenne31, (pool in mersenne_pool()),
+    (&pool)
+);

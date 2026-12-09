@@ -20,7 +20,7 @@ use fgf::{Elem, Field, FieldBuffer, FieldElem, FiniteField, HasGenerator};
 use gfm::dense::{Matrix, Ple};
 use structmat::{
     Cauchy, CollisionAxis, CollisionError, Vandermonde, cauchy_inverse_coefficients_into_scratch,
-    cauchy_inverse_into_scratch, cauchy_row_combinations_into_scratch, cauchy_scratch_len,
+    cauchy_row_combinations_into_scratch, cauchy_scratch_len,
 };
 
 type Gf8Aes = FiniteField<2, 8, Polynomial<AES>>;
@@ -320,6 +320,43 @@ fn find_generator<F: Field>(order_minus_one_prime_factors: &[u128]) -> Elem<F> {
 // Binary fields
 // ---------------------------------------------------------------------------
 
+/// The elements whose little-endian encodings are `values`.
+fn elems<F: FieldBuffer>(values: &[u64]) -> Vec<Elem<F>> {
+    values.iter().map(|&i| elem::<F>(i)).collect()
+}
+
+/// The square indexed Cauchy at `k`, checked against raw entries in both
+/// inverse orders.
+fn check_indexed_square<F: FieldBuffer>(k: usize) {
+    let unit = unit_scales::<F>(k);
+    let indexed = Cauchy::<F>::indexed(k, k).unwrap();
+    check_cauchy(indexed.row_points(), indexed.col_points(), &unit, &unit);
+}
+
+/// The square indexed Cauchy at `k`, checked also against the `Ple`
+/// elimination oracle.
+fn check_indexed_elimination<F: FieldBuffer>(k: usize) {
+    let unit = unit_scales::<F>(k);
+    let indexed = Cauchy::<F>::indexed(k, k).unwrap();
+    check_cauchy_elimination(indexed.row_points(), indexed.col_points(), &unit, &unit);
+}
+
+/// The square geometric Cauchy at `k` under generator `g`, checked against
+/// raw entries in both inverse orders.
+fn check_geometric_square<F: FieldBuffer>(k: usize, g: Elem<F>) {
+    let unit = unit_scales::<F>(k);
+    let geometric = Cauchy::<F>::geometric(k, k, g).expect("generator has full order");
+    check_cauchy(geometric.row_points(), geometric.col_points(), &unit, &unit);
+}
+
+/// The square geometric Cauchy at `k` under generator `g`, checked also
+/// against the `Ple` elimination oracle.
+fn check_geometric_elimination<F: FieldBuffer>(k: usize, g: Elem<F>) {
+    let unit = unit_scales::<F>(k);
+    let geometric = Cauchy::<F>::geometric(k, k, g).expect("generator has full order");
+    check_cauchy_elimination(geometric.row_points(), geometric.col_points(), &unit, &unit);
+}
+
 /// The AES polynomial basis and the two ordered bases (Normal and Cantor)
 /// over it: every Cauchy policy and the Vandermonde inverse, against raw
 /// entries and the elimination oracle.
@@ -327,43 +364,15 @@ fn find_generator<F: Field>(order_minus_one_prime_factors: &[u128]) -> Elem<F> {
 fn binary_bases_invert() {
     fn check<F: FieldBuffer>(g: Elem<F>) {
         for k in [1usize, 2, 3, 5] {
-            check_cauchy::<F>(
-                Cauchy::<F>::indexed(k, k).unwrap().row_points(),
-                Cauchy::<F>::indexed(k, k).unwrap().col_points(),
-                &unit_scales(k),
-                &unit_scales(k),
-            );
-            let geometric = Cauchy::<F>::geometric(k, k, g).expect("generator has full order");
-            check_cauchy::<F>(
-                geometric.row_points(),
-                geometric.col_points(),
-                &unit_scales(k),
-                &unit_scales(k),
-            );
-            check_cauchy_elimination::<F>(
-                geometric.row_points(),
-                geometric.col_points(),
-                &unit_scales(k),
-                &unit_scales(k),
-            );
+            check_indexed_square::<F>(k);
+            check_geometric_square::<F>(k, g);
+            check_geometric_elimination::<F>(k, g);
         }
         // Scattered byte-coded points with nonzero multipliers.
-        let x: Vec<_> = [1u64, 7, 42, 200, 0x5A]
-            .iter()
-            .map(|&i| elem::<F>(i))
-            .collect();
-        let y: Vec<_> = [3u64, 9, 100, 255, 0x11]
-            .iter()
-            .map(|&i| elem::<F>(i))
-            .collect();
-        let r: Vec<_> = [2u64, 3, 5, 17, 0x21]
-            .iter()
-            .map(|&i| elem::<F>(i))
-            .collect();
-        let s: Vec<_> = [11u64, 13, 0x40, 0x7F, 29]
-            .iter()
-            .map(|&i| elem::<F>(i))
-            .collect();
+        let x = elems::<F>(&[1, 7, 42, 200, 0x5A]);
+        let y = elems::<F>(&[3, 9, 100, 255, 0x11]);
+        let r = elems::<F>(&[2, 3, 5, 17, 0x21]);
+        let s = elems::<F>(&[11, 13, 0x40, 0x7F, 29]);
         check_cauchy::<F>(&x, &y, &r, &s);
         check_cauchy_elimination::<F>(&x, &y, &r, &s);
         check_vandermonde::<F>(&x);
@@ -379,26 +388,9 @@ fn binary_bases_invert() {
 fn wide_binary_fields_invert() {
     fn check<F: FieldBuffer>(g: Elem<F>) {
         for k in [1usize, 2, 5, 8] {
-            let indexed = Cauchy::<F>::indexed(k, k).unwrap();
-            check_cauchy::<F>(
-                indexed.row_points(),
-                indexed.col_points(),
-                &unit_scales(k),
-                &unit_scales(k),
-            );
-            check_cauchy_elimination::<F>(
-                indexed.row_points(),
-                indexed.col_points(),
-                &unit_scales(k),
-                &unit_scales(k),
-            );
-            let geometric = Cauchy::<F>::geometric(k, k, g).expect("generator has full order");
-            check_cauchy::<F>(
-                geometric.row_points(),
-                geometric.col_points(),
-                &unit_scales(k),
-                &unit_scales(k),
-            );
+            check_indexed_square::<F>(k);
+            check_indexed_elimination::<F>(k);
+            check_geometric_square::<F>(k, g);
         }
         let x: Vec<_> = (1..=6u64).map(elem::<F>).collect();
         let y: Vec<_> = (11..=16u64).map(elem::<F>).collect();
@@ -425,45 +417,16 @@ fn wide_binary_fields_invert() {
 fn prime_fields_invert() {
     fn check<F: FieldBuffer + HasGenerator>(modulus: u64) {
         for k in [1usize, 2, 5, 17] {
-            let indexed = Cauchy::<F>::indexed(k, k).unwrap();
-            check_cauchy::<F>(
-                indexed.row_points(),
-                indexed.col_points(),
-                &unit_scales(k),
-                &unit_scales(k),
-            );
-            check_cauchy_elimination::<F>(
-                indexed.row_points(),
-                indexed.col_points(),
-                &unit_scales(k),
-                &unit_scales(k),
-            );
+            check_indexed_square::<F>(k);
+            check_indexed_elimination::<F>(k);
         }
-        let x: Vec<_> = [5u64, modulus - 1, 123_456, modulus - 2_147, 3]
-            .iter()
-            .map(|&i| elem::<F>(i))
-            .collect();
-        let y: Vec<_> = [7u64, 987_654, modulus - 9, modulus - 2, modulus - 1_000]
-            .iter()
-            .map(|&i| elem::<F>(i))
-            .collect();
-        let r: Vec<_> = [2u64, modulus - 1, 5, modulus - 3, 7]
-            .iter()
-            .map(|&i| elem::<F>(i))
-            .collect();
-        let s: Vec<_> = [11u64, 13, modulus - 5, 17, modulus - 2]
-            .iter()
-            .map(|&i| elem::<F>(i))
-            .collect();
+        let x = elems::<F>(&[5, modulus - 1, 123_456, modulus - 2_147, 3]);
+        let y = elems::<F>(&[7, 987_654, modulus - 9, modulus - 2, modulus - 1_000]);
+        let r = elems::<F>(&[2, modulus - 1, 5, modulus - 3, 7]);
+        let s = elems::<F>(&[11, 13, modulus - 5, 17, modulus - 2]);
         check_cauchy::<F>(&x, &y, &r, &s);
         check_cauchy_elimination::<F>(&x, &y, &r, &s);
-        let geometric = Cauchy::<F>::geometric(4, 4, Elem::<F>::GENERATOR).unwrap();
-        check_cauchy::<F>(
-            geometric.row_points(),
-            geometric.col_points(),
-            &unit_scales(4),
-            &unit_scales(4),
-        );
+        check_geometric_square::<F>(4, Elem::<F>::GENERATOR);
         check_vandermonde::<F>(&x);
         check_vandermonde_elimination::<F>(&x);
     }
@@ -479,12 +442,9 @@ fn goldilocks_square_extension_inverts() {
     // `1 + 3t`, a generator of the multiplicative group of order p² − 1.
     let g = Elem::<GoldilocksSquareField>::from_raw([1, 3]);
     for k in [1usize, 2, 3, 5] {
-        let indexed = Cauchy::<GoldilocksSquareField>::indexed(k, k).unwrap();
-        let unit = unit_scales::<GoldilocksSquareField>(k);
-        check_cauchy(indexed.row_points(), indexed.col_points(), &unit, &unit);
-        check_cauchy_elimination(indexed.row_points(), indexed.col_points(), &unit, &unit);
-        let geometric = Cauchy::geometric(k, k, g).expect("generator has full order");
-        check_cauchy(geometric.row_points(), geometric.col_points(), &unit, &unit);
+        check_indexed_square::<GoldilocksSquareField>(k);
+        check_indexed_elimination::<GoldilocksSquareField>(k);
+        check_geometric_square::<GoldilocksSquareField>(k, g);
     }
     // Component points: the base elements `a`, the indeterminate `t`, their
     // negatives, and mixed limbs.
@@ -582,61 +542,7 @@ fn scalar_only_fields_invert() {
         // `x`, extra rows avoid `y`; each output is checked against the raw
         // entries alone.
         let elements = all_elements::<F>();
-        let a = cauchy_matrix(x, y, &unit_scales(k), &unit_scales(k));
-        let mut inverse = vec![Elem::<F>::ZERO; k * k];
-        let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(k)];
-        cauchy_inverse_into_scratch::<F>(&mut inverse, x, y, &mut scratch).expect("disjoint sets");
-        assert_eq!(
-            rows_of(&inverse, k),
-            rows_of(&cauchy_inverse(x, y, &unit_scales(k), &unit_scales(k)), k)
-        );
-
-        let z: Vec<_> = elements
-            .iter()
-            .copied()
-            .filter(|value| !x.contains(value))
-            .collect();
-        let mut fused = vec![Elem::<F>::ZERO; z.len() * k];
-        cauchy_inverse_coefficients_into_scratch::<F>(
-            &mut inverse,
-            &mut fused,
-            x,
-            y,
-            &z,
-            &mut scratch,
-        )
-        .expect("extra columns avoid the row set");
-        let w: Vec<_> = elements
-            .iter()
-            .copied()
-            .filter(|value| !y.contains(value))
-            .collect();
-        let mut combinations = vec![Elem::<F>::ZERO; w.len() * k];
-        cauchy_row_combinations_into_scratch::<F>(
-            &mut inverse,
-            &mut combinations,
-            x,
-            y,
-            &w,
-            &mut scratch,
-        )
-        .expect("extra rows avoid the column set");
-        for (position, &z) in z.iter().enumerate() {
-            for row in 0..k {
-                let solved = (0..k).fold(Elem::<F>::ZERO, |acc, i| {
-                    acc.add(a[row][i].mul(fused[position * k + i]))
-                });
-                assert_eq!(solved, x[row].sub(z).inv(), "A · (A⁻¹ c(z)) = c(z)");
-            }
-        }
-        for (position, &z) in w.iter().enumerate() {
-            for col in 0..k {
-                let extended = (0..k).fold(Elem::<F>::ZERO, |acc, i| {
-                    acc.add(combinations[position * k + i].mul(a[i][col]))
-                });
-                assert_eq!(extended, z.sub(y[col]).inv(), "w · A = C[z, J]");
-            }
-        }
+        check_fused_cores(x, y, &elements);
 
         // Vandermonde forms reachable without a byte form.
         let vandermonde = Vandermonde::<F>::from_points(&points[..2 * k]).expect("distinct points");
@@ -677,6 +583,14 @@ fn tuples<F: Field>(pool: &[Elem<F>], k: usize) -> Vec<Vec<Elem<F>>> {
     out
 }
 
+/// The elements of `pool` not in `picked`.
+fn excluding<F: Field>(pool: &[Elem<F>], picked: &[Elem<F>]) -> Vec<Elem<F>> {
+    pool.iter()
+        .copied()
+        .filter(|value| !picked.contains(value))
+        .collect()
+}
+
 /// Every unordered subset of `pool` of size `n`, in pool order: the point
 /// sets of the Vandermonde enumerations.
 fn subsets<T: Copy>(pool: &[T], n: usize) -> Vec<Vec<T>> {
@@ -715,6 +629,35 @@ fn geometric_axis(e: usize, k: usize) -> (CollisionAxis, usize) {
     }
 }
 
+/// Pins a 2 × 2 Vandermonde minor built from the raw rows `rows` (point
+/// indices) and columns `columns` (power indices): both rows agree on each
+/// selected column, and the minor is singular.
+fn assert_singular_minor<F: FieldBuffer>(
+    v: &Dense<F>,
+    rows: [usize; 2],
+    columns: [usize; 2],
+    message: &str,
+) {
+    let mut minor = Matrix::<F>::zeros(2, 2).expect("square minor");
+    for (a, &row) in rows.iter().enumerate() {
+        for (b, &column) in columns.iter().enumerate() {
+            minor.set(a, b, v[row][column]);
+        }
+    }
+    for (b, &column) in columns.iter().enumerate() {
+        assert_eq!(
+            minor.get(0, b),
+            minor.get(1, b),
+            "x^{column} agrees across the two rows"
+        );
+    }
+    assert!(
+        Ple::decompose(minor).rank() < 2,
+        "{message} must be singular over {}",
+        F::NAME
+    );
+}
+
 /// The exhaustive sweep of one tiny field.
 ///
 /// * Every square Cauchy matrix: every ordered pair of disjoint `(X, Y)` of
@@ -741,11 +684,7 @@ fn exhaustive_tiny_field<F: FieldBuffer>() {
     let mut square_cases = 0usize;
     for size in 0..=q / 2 {
         for x in tuples(&elements, size) {
-            let rest: Vec<_> = elements
-                .iter()
-                .copied()
-                .filter(|value| !x.contains(value))
-                .collect();
+            let rest = excluding(&elements, &x);
             let unit = unit_scales::<F>(size);
             for y in tuples(&rest, size) {
                 square_cases += 1;
@@ -791,11 +730,7 @@ fn exhaustive_tiny_field<F: FieldBuffer>() {
     let mut rectangular_cases = 0usize;
     for k in 0..=q {
         for x in tuples(&elements, k) {
-            let rest: Vec<_> = elements
-                .iter()
-                .copied()
-                .filter(|value| !x.contains(value))
-                .collect();
+            let rest = excluding(&elements, &x);
             for m in 0..=q - k {
                 for y in tuples(&rest, m) {
                     rectangular_cases += 1;
@@ -935,35 +870,19 @@ fn exhaustive_tiny_field<F: FieldBuffer>() {
             .iter()
             .position(|p| *p == at::<F>(F::ORDER - 1))
             .expect("−1 is an element");
-        let mut minor = Matrix::<F>::zeros(2, 2).expect("square minor");
-        minor.set(0, 0, v[one][0]);
-        minor.set(0, 1, v[one][2]);
-        minor.set(1, 0, v[minus_one][0]);
-        minor.set(1, 1, v[minus_one][2]);
-        assert_eq!(minor.get(0, 0), minor.get(1, 0), "x⁰ = 1 at 1 and −1");
-        assert_eq!(minor.get(0, 1), minor.get(1, 1), "x² = 1 at 1 and −1");
-        assert!(
-            Ple::decompose(minor).rank() < 2,
-            "the rows 1 and −1 over the columns x⁰ and x² must be singular over {}",
-            F::NAME
+        assert_singular_minor::<F>(
+            &v,
+            [one, minus_one],
+            [0, 2],
+            "the rows 1 and −1 over the columns x⁰ and x²",
         );
     }
     let nonzero: Vec<usize> = (0..q).filter(|&i| !elements[i].is_zero()).collect();
-    let mut minor = Matrix::<F>::zeros(2, 2).expect("square minor");
-    minor.set(0, 0, v[nonzero[0]][0]);
-    minor.set(0, 1, v[nonzero[0]][q - 1]);
-    minor.set(1, 0, v[nonzero[1]][0]);
-    minor.set(1, 1, v[nonzero[1]][q - 1]);
-    assert_eq!(minor.get(0, 0), minor.get(1, 0), "x⁰ = 1 at both points");
-    assert_eq!(
-        minor.get(0, 1),
-        minor.get(1, 1),
-        "a^(q−1) = b^(q−1) = 1 at distinct nonzero a and b"
-    );
-    assert!(
-        Ple::decompose(minor).rank() < 2,
-        "two distinct nonzero points over the columns x⁰ and x^(q−1) must be singular over {}",
-        F::NAME
+    assert_singular_minor::<F>(
+        &v,
+        [nonzero[0], nonzero[1]],
+        [0, q - 1],
+        "two distinct nonzero points over the columns x⁰ and x^(q−1)",
     );
 
     // The exhaustive sweep agrees: some square minor with no zero row —
@@ -1011,11 +930,7 @@ fn check_fused_cores<F: Field>(x: &[Elem<F>], y: &[Elem<F>], elements: &[Elem<F>
     let mut inverse = vec![Elem::<F>::ZERO; k * k];
     let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(k)];
 
-    let extra_columns: Vec<_> = elements
-        .iter()
-        .copied()
-        .filter(|z| !x.contains(z))
-        .collect();
+    let extra_columns = excluding(elements, x);
     let mut fused = vec![Elem::<F>::ZERO; extra_columns.len() * k];
     cauchy_inverse_coefficients_into_scratch::<F>(
         &mut inverse,
@@ -1039,11 +954,7 @@ fn check_fused_cores<F: Field>(x: &[Elem<F>], y: &[Elem<F>], elements: &[Elem<F>
         }
     }
 
-    let extra_rows: Vec<_> = elements
-        .iter()
-        .copied()
-        .filter(|z| !y.contains(z))
-        .collect();
+    let extra_rows = excluding(elements, y);
     let mut combinations = vec![Elem::<F>::ZERO; extra_rows.len() * k];
     cauchy_row_combinations_into_scratch::<F>(
         &mut inverse,
@@ -1064,22 +975,21 @@ fn check_fused_cores<F: Field>(x: &[Elem<F>], y: &[Elem<F>], elements: &[Elem<F>
     }
 }
 
-#[test]
-fn exhaustive_gf4() {
-    exhaustive_tiny_field::<Gf4>();
+/// The four tiny fields the exhaustive sweep runs on.
+macro_rules! exhaustive {
+    ($($name:ident: $field:ty),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                exhaustive_tiny_field::<$field>();
+            }
+        )*
+    };
 }
 
-#[test]
-fn exhaustive_gf5() {
-    exhaustive_tiny_field::<Gf5>();
-}
-
-#[test]
-fn exhaustive_gf7() {
-    exhaustive_tiny_field::<Gf7>();
-}
-
-#[test]
-fn exhaustive_gf8() {
-    exhaustive_tiny_field::<Gf8>();
+exhaustive! {
+    exhaustive_gf4: Gf4,
+    exhaustive_gf5: Gf5,
+    exhaustive_gf7: Gf7,
+    exhaustive_gf8: Gf8,
 }
