@@ -100,16 +100,19 @@ copy of each.
 
 ```toml
 [dependencies]
-structmat = "=1.0.0"
-fgf = "=4.3.0"
+structmat = "=1.0.1"
+fgf = "=4.3.2"
+# Match these pins if your crate also depends on gfm or poly-ring directly:
+# gfm = "=2.2.1"
+# poly-ring = "=2.1.2"
 ```
 
 For a `no_std` build, drop the default features:
 
 ```toml
 [dependencies]
-structmat = { version = "=1.0.0", default-features = false }
-fgf = "=4.3.0"
+structmat = { version = "=1.0.1", default-features = false }
+fgf = { version = "=4.3.2", default-features = false }
 ```
 
 ### Features
