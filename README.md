@@ -14,7 +14,9 @@ polynomial ring behind the Vandermonde inverse comes from
 [`poly-ring`](https://github.com/nanithefkuc/poly-ring). Nothing here
 re-implements any of them.
 
-The crate is `#![forbid(unsafe_code)]` and owns no kernels: every operation
+The crate is `#![forbid(unsafe_code)]` (see
+[UNSAFE.md](https://github.com/nanithefkuc/structmat/blob/main/UNSAFE.md) for
+the test-only allocation counter) and owns no kernels: every operation
 is scalar over `fgf` elements, with no backend detection and no dispatch
 surface. It builds as `no_std` without default features.
 
@@ -150,16 +152,19 @@ for i in 0..k {
 }
 ```
 
+## Performance
+
+[BENCHMARKS.md](https://github.com/nanithefkuc/structmat/blob/main/BENCHMARKS.md)
+records closed-form inversion measurements against `gfm` PLE elimination and
+reproduction details.
+
 ## Building
 
-Run the shared recipes from inside the crate directory:
-
-```sh
-just build        # release build, all features
-just test         # the host test run
-just validate     # lint, deps, doc, unsafe-check, cover; `just api` runs separately
-```
+From the repository root, `cargo build` and `cargo test` cover the fast inner
+loop. The `justfile` wraps the verification gates CI runs (`just --list`):
+`just test` runs the host suite and `just validate` runs the full pull-request
+gate.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](https://github.com/nanithefkuc/structmat/blob/main/LICENSE).

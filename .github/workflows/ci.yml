@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, v1]
   pull_request:
 
 env:
@@ -34,27 +34,29 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-      - run: just cross-target ${{ matrix.target }}
+      - run: cargo build --target ${{ matrix.target }} --no-default-features
 
   api:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - run: rustup toolchain install nightly-2026-09-30 --profile minimal
       - uses: taiki-e/install-action@v2
         with:
           tool: just,cargo-public-api@0.52.0
-      - run: just api
+      - run: just validate api
 
   msrv:
+    name: msrv 1.93
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.93
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93"
       - uses: taiki-e/install-action@v2
         with:
           tool: just
-      - run: just msrv
+      - uses: Swatinem/rust-cache@v2
+      - run: just validate msrv
