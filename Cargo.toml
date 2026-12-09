@@ -1,13 +1,12 @@
 [package]
 name = "structmat"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
 description = "Displacement-structured matrices over finite fields: Cauchy, Vandermonde, closed-form inverses."
 repository = "https://github.com/nanithefkuc/structmat"
 readme = "README.md"
-homepage = "https://github.com/nanithefkuc/structmat"
 categories = ["algorithms", "mathematics", "no-std"]
 include = [
     "/src/**",
@@ -30,13 +29,13 @@ internals = []
 [dependencies]
 # Field arithmetic. Registry-pinned to the exact version `gfm` and `poly-ring`
 # require, so the graph resolves one copy.
-fgf = { version = "=4.3.0", default-features = false }
+fgf = { version = "=4.3.2", default-features = false }
 # Dense storage and the PLE decomposition the closed forms are differential-
 # tested against.
-gfm = { version = "=2.2.0", default-features = false }
+gfm = { version = "=2.2.1", default-features = false }
 # The polynomial ring supplies the master/quotient algebra for the Vandermonde
 # inverse.
-poly-ring = { version = "=2.1.1", default-features = false }
+poly-ring = { version = "=2.1.2", default-features = false }
 
 [dev-dependencies]
 # Default features pull in plotters + rayon, which this harness does not use.

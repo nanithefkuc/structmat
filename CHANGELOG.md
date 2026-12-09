@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-09
+
+### Changed
+
+- Pin `fgf = "=4.3.2"`, `gfm = "=2.2.1"`, and `poly-ring = "=2.1.2"`.
+  Consumers with direct dependencies on `fgf`, `gfm`, or `poly-ring` must
+  match those pins.
+
 ## [1.0.0] - 2026-12-03
 
 ### Added
