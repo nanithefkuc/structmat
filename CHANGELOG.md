@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-10
+
+### Changed
+
+- Pin `fgf = "=4.4.0"`, `gfm = "=2.2.2"`, and `poly-ring = "=2.2.0"`.
+  Consumers with direct dependencies on `fgf`, `gfm`, or `poly-ring` must
+  match those pins. [#6](https://github.com/nanithefkuc/structmat/issues/6).
+
 ## [1.0.1] - 2026-12-09
 
 ### Changed

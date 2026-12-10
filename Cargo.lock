@@ -83,9 +83,9 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "butterfly-fft"
-version = "2.0.5"
+version = "2.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76569b24ae3de1f47c5f52bf9ccd47e2df84d0278fb51c0793a5406607c9ff14"
+checksum = "3731cc111938add780eaa3db68302d0b180eb48f4e7a7fa1bac381e9e9727b32"
 dependencies = [
  "fgf",
  "simdispatch",
@@ -228,9 +228,9 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fgf"
-version = "4.3.2"
+version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57b6177b67e5fcb07c339758fdc6186d4cf46078a270a9ce5eafefcdd28c780e"
+checksum = "660ceb020c01c9be55e59e6b8d69d29a48199876b282fa9276426aa69c42a7c0"
 dependencies = [
  "simdispatch",
 ]
@@ -272,9 +272,9 @@ dependencies = [
 
 [[package]]
 name = "gfm"
-version = "2.2.1"
+version = "2.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a62159e373be256c0a42ae0abadaae4c95159606457328644f50b8e05147ec44"
+checksum = "e3df3395af09bed623c8c9598fc758212e35b1cc259f73823b8f8d32a4bb5a9a"
 dependencies = [
  "fgf",
 ]
@@ -356,9 +356,9 @@ dependencies = [
 
 [[package]]
 name = "poly-ring"
-version = "2.1.2"
+version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6a6965f4e7c0db16842788ec22dcdffa8cd7d7a4e025a454e62f0f72c5bc788"
+checksum = "d8268218afd230f20d6efb5c599af4e2343fd85c1674b314cfb7a51d9a367615"
 dependencies = [
  "butterfly-fft",
  "fgf",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "structmat"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "criterion",
  "fgf",
