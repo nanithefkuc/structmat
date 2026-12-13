@@ -8,7 +8,7 @@ shift || true
 single_host_runs() {
     export CARGO_PROFILE_TEST_OPT_LEVEL=0
     local run=(cargo llvm-cov nextest --no-report --no-tests=warn)
-    cargo llvm-cov clean --workspace
+    cargo llvm-cov clean --profraw-only
     "${run[@]}" --all-features
     "${run[@]}" --no-default-features
 }
@@ -23,8 +23,7 @@ case "${cmd}" in
     run)
         single_host_runs
         mapfile -t ignore < <(cov_ignore)
-        cargo llvm-cov report --summary-only "${ignore[@]}"
-        cargo llvm-cov report --fail-under-lines "${COV_MIN}" "${ignore[@]}"
+        cargo llvm-cov report --summary-only --fail-under-lines "${COV_MIN}" "${ignore[@]}"
         ;;
     html)
         single_host_runs
