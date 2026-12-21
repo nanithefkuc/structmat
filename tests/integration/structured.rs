@@ -20,7 +20,7 @@ use gfm::dense::{Matrix, Ple};
 use structmat::{
     CapacityError, Cauchy, CollisionAxis, CollisionError, ScaleAxis, Vandermonde, ZeroScaleError,
     cauchy_inverse_coefficients_into_scratch, cauchy_row_combinations_into_scratch,
-    cauchy_scratch_len,
+    cauchy_scratch_len, vandermonde_scratch_len,
 };
 
 /// GF(2^8) under the AES polynomial `0x11B`.
@@ -1241,8 +1241,9 @@ fn vandermonde_inverse_matches_ple() {
     }
 }
 
-/// Materializes the Vandermonde on `{0..n}`, inverts it both ways, and
-/// compares the closed form against `Ple::inverse` entry for entry.
+/// Materializes the Vandermonde on `{0..n}`, inverts it through
+/// `inverse_into_matrix`, `inverse_into`, and `inverse_into_scratch`, and
+/// compares every entry against `Ple::inverse`.
 fn check_vandermonde_inverse_ple<F: FieldBuffer>(n: usize) {
     let points: Vec<_> = (0..n as u64).map(elem::<F>).collect();
     let v = Vandermonde::<F>::from_points(&points).unwrap();
@@ -1250,14 +1251,166 @@ fn check_vandermonde_inverse_ple<F: FieldBuffer>(n: usize) {
     v.materialize_into_matrix(&mut vm);
     let mut vinv = Matrix::<F>::zeros(n, n).unwrap();
     v.inverse_into_matrix(&mut vinv);
+    let mut slice_inv = vec![Elem::<F>::ZERO; n * n];
+    v.inverse_into(&mut slice_inv);
+    let mut scratch_inv = vec![Elem::<F>::ZERO; n * n];
+    let mut scratch = vec![Elem::<F>::ZERO; vandermonde_scratch_len(n)];
+    v.inverse_into_scratch(&mut scratch_inv, &mut scratch);
+    assert_eq!(scratch_inv, slice_inv, "scratch vs inverse_into n={n}");
     let ple = Ple::decompose(vm.clone());
     let mut ple_inv = Matrix::<F>::zeros(n, n).unwrap();
     ple.inverse_into(&mut ple_inv).unwrap();
     for i in 0..n {
         for j in 0..n {
-            assert_eq!(vinv.get(i, j), ple_inv.get(i, j), "({i},{j}) n={n}");
+            let want = ple_inv.get(i, j);
+            assert_eq!(vinv.get(i, j), want, "matrix ({i},{j}) n={n}");
+            assert_eq!(scratch_inv[i * n + j], want, "scratch ({i},{j}) n={n}");
         }
     }
+}
+
+/// Non-contiguous and shuffled evaluation points (including zero) match
+/// `Ple::inverse` through `inverse_into_scratch` and `inverse_into_matrix`.
+#[test]
+fn vandermonde_inverse_shuffled_points_match_ple() {
+    fn check<F: FieldBuffer>(raw: &[u64]) {
+        let n = raw.len();
+        let points: Vec<_> = raw.iter().copied().map(elem::<F>).collect();
+        let v = Vandermonde::<F>::from_points(&points).unwrap();
+        let mut vm = Matrix::<F>::zeros(n, n).unwrap();
+        v.materialize_into_matrix(&mut vm);
+        let ple = Ple::decompose(vm);
+        let mut ple_inv = Matrix::<F>::zeros(n, n).unwrap();
+        ple.inverse_into(&mut ple_inv).unwrap();
+        let mut mat_inv = Matrix::<F>::zeros(n, n).unwrap();
+        v.inverse_into_matrix(&mut mat_inv);
+        let mut slice_inv = vec![Elem::<F>::ZERO; n * n];
+        let mut scratch = vec![Elem::<F>::ZERO; vandermonde_scratch_len(n)];
+        v.inverse_into_scratch(&mut slice_inv, &mut scratch);
+        for i in 0..n {
+            for j in 0..n {
+                assert_eq!(mat_inv.get(i, j), ple_inv.get(i, j));
+                assert_eq!(slice_inv[i * n + j], ple_inv.get(i, j));
+            }
+        }
+    }
+    check::<Gf8B>(&[0x85, 0, 0x13, 0xFE, 0x07, 0x42]);
+    check::<Gf16>(&[0x1234, 0, 0x00FF, 0xBEEF, 0x0003]);
+    check::<Mersenne31>(&[99, 0, 17, 1_000_003, 5, 42]);
+    check::<Goldilocks>(&[1_000_000_007, 0, 7, 13, 999]);
+}
+
+/// Cauchy `inverse_into_matrix_scratch` matches `inverse_into_scratch`
+/// bit-for-bit across unscaled, partially unit-scaled, and fully scaled
+/// matrices on both elementwise and batched strategies.
+#[test]
+fn cauchy_matrix_inverse_matches_slice_across_scale_patterns() {
+    fn check<F: FieldBuffer>() {
+        for k in [0usize, 1, 2, 4, 8, 16] {
+            let base = Cauchy::<F>::indexed(k, k).expect("2k within the field order");
+            let ones = vec![Elem::<F>::ONE; k];
+            let mixed_row: Vec<_> = (0..k)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        Elem::<F>::ONE
+                    } else {
+                        elem::<F>(i as u64 + 3)
+                    }
+                })
+                .collect();
+            let mixed_col: Vec<_> = (0..k)
+                .map(|j| {
+                    if j % 2 == 1 {
+                        Elem::<F>::ONE
+                    } else {
+                        elem::<F>(j as u64 + 5)
+                    }
+                })
+                .collect();
+            let full_row: Vec<_> = (0..k).map(|i| elem::<F>(i as u64 + 7)).collect();
+            let full_col: Vec<_> = (0..k).map(|j| elem::<F>(j as u64 + 11)).collect();
+
+            let cases = [
+                base.clone(),
+                base.clone().with_scales(&ones, &full_col).unwrap(),
+                base.clone().with_scales(&full_row, &ones).unwrap(),
+                base.clone().with_scales(&mixed_row, &mixed_col).unwrap(),
+                base.with_scales(&full_row, &full_col).unwrap(),
+            ];
+            let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(k)];
+            let mut slice_out = vec![Elem::<F>::ZERO; k * k];
+            let mut mat_out = Matrix::<F>::zeros(k, k).unwrap();
+            for cauchy in cases {
+                cauchy
+                    .inverse_into_scratch(&mut slice_out, &mut scratch)
+                    .unwrap();
+                cauchy
+                    .inverse_into_matrix_scratch(&mut mat_out, &mut scratch)
+                    .unwrap();
+                slice_matches_matrix(&mat_out, &slice_out);
+            }
+        }
+    }
+    check::<Gf8B>();
+    check::<Mersenne31>();
+    check::<Goldilocks>();
+}
+
+/// Fused batched emission at `k = 1`, `k = 2`, and `extra_len = 0, 1, 5`
+/// agrees with explicit matrix multiplication.
+#[test]
+fn cauchy_fused_batched_edge_geometries_match_multiply() {
+    fn check<F: FieldBuffer>() {
+        for (k, extra_len) in [(1usize, 0usize), (1, 1), (1, 5), (2, 1), (2, 5), (4, 3)] {
+            let cauchy = Cauchy::<F>::indexed(k + extra_len, k + extra_len).unwrap();
+            let base_rows: Vec<usize> = (0..k).collect();
+            let base_cols: Vec<usize> = (0..k).collect();
+            let extra_rows: Vec<usize> = (k..k + extra_len).collect();
+            let extra_cols: Vec<usize> = (k..k + extra_len).collect();
+            let mut inverse = vec![Elem::<F>::ZERO; k * k];
+            let mut weights = vec![Elem::<F>::ZERO; extra_len * k];
+            let mut coeffs = vec![Elem::<F>::ZERO; extra_len * k];
+            let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(k)];
+            cauchy
+                .submatrix_row_combinations_into_scratch(
+                    &mut inverse,
+                    &mut weights,
+                    &base_rows,
+                    &base_cols,
+                    &extra_rows,
+                    &mut scratch,
+                )
+                .unwrap();
+            for (p, &zr) in extra_rows.iter().enumerate() {
+                for &bc in &base_cols {
+                    let sum = (0..k).fold(Elem::<F>::ZERO, |acc, i| {
+                        acc.add(weights[p * k + i].mul(cauchy.coefficient(base_rows[i], bc)))
+                    });
+                    assert_eq!(sum, cauchy.coefficient(zr, bc));
+                }
+            }
+            cauchy
+                .submatrix_column_coefficients_into_scratch(
+                    &mut inverse,
+                    &mut coeffs,
+                    &base_rows,
+                    &base_cols,
+                    &extra_cols,
+                    &mut scratch,
+                )
+                .unwrap();
+            for (t, &zc) in extra_cols.iter().enumerate() {
+                for &br in &base_rows {
+                    let sum = (0..k).fold(Elem::<F>::ZERO, |acc, j| {
+                        acc.add(cauchy.coefficient(br, base_cols[j]).mul(coeffs[t * k + j]))
+                    });
+                    assert_eq!(sum, cauchy.coefficient(br, zc));
+                }
+            }
+        }
+    }
+    check::<Mersenne31>();
+    check::<Goldilocks>();
 }
 
 /// The documented orientation: the Lagrange basis coefficient vectors are
@@ -1381,6 +1534,32 @@ fn vandermonde_empty_is_trivially_invertible() {
     let mut slice: [Elem<Gf8B>; 0] = [];
     v.materialize_into(&mut slice);
     v.inverse_into(&mut slice);
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; vandermonde_scratch_len(0)];
+    v.inverse_into_scratch(&mut slice, &mut scratch);
+}
+
+#[test]
+#[should_panic(expected = "vandermonde_scratch_len: 2 * n + 1 overflows usize")]
+fn vandermonde_scratch_len_rejects_overflow() {
+    let _ = vandermonde_scratch_len(usize::MAX / 2 + 1);
+}
+
+#[test]
+#[should_panic(expected = "vandermonde inverse_into_scratch: output")]
+fn vandermonde_inverse_into_scratch_rejects_wrong_length() {
+    let v = Vandermonde::<Gf8B>::from_points(&[elem::<Gf8B>(1), elem::<Gf8B>(2)]).unwrap();
+    let mut out = vec![Elem::<Gf8B>::ZERO; 3];
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; vandermonde_scratch_len(2)];
+    v.inverse_into_scratch(&mut out, &mut scratch);
+}
+
+#[test]
+#[should_panic(expected = "vandermonde inverse_into_scratch: scratch")]
+fn vandermonde_inverse_into_scratch_rejects_short_scratch() {
+    let v = Vandermonde::<Gf8B>::from_points(&[elem::<Gf8B>(1), elem::<Gf8B>(2)]).unwrap();
+    let mut out = vec![Elem::<Gf8B>::ZERO; 4];
+    let mut scratch = vec![Elem::<Gf8B>::ZERO; vandermonde_scratch_len(2) - 1];
+    v.inverse_into_scratch(&mut out, &mut scratch);
 }
 
 #[test]
@@ -2192,6 +2371,10 @@ fn destinations_are_fully_overwritten() {
         });
         writes_every_entry::<F>("vandermonde inverse_into", 16, |out| {
             vandermonde.inverse_into(out)
+        });
+        let mut v_scratch = vec![Elem::<F>::ZERO; vandermonde_scratch_len(4)];
+        writes_every_entry::<F>("vandermonde inverse_into_scratch", 16, |out| {
+            vandermonde.inverse_into_scratch(out, &mut v_scratch)
         });
         writes_every_matrix_entry::<F>("vandermonde inverse_into_matrix", 4, 4, |out| {
             vandermonde.inverse_into_matrix(out)

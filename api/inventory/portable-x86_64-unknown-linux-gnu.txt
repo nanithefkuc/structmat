@@ -132,6 +132,7 @@ impl<F: fgf::field::Field> structmat::Vandermonde<F>
 pub fn structmat::Vandermonde<F>::coefficient(&self, usize, usize) -> fgf::field::Elem<F>
 pub fn structmat::Vandermonde<F>::cols(&self) -> usize
 pub fn structmat::Vandermonde<F>::from_points(&[fgf::field::Elem<F>]) -> core::result::Result<Self, structmat::CollisionError>
+pub fn structmat::Vandermonde<F>::inverse_into_scratch(&self, &mut [fgf::field::Elem<F>], &mut [fgf::field::Elem<F>])
 pub fn structmat::Vandermonde<F>::materialize_into(&self, &mut [fgf::field::Elem<F>])
 pub fn structmat::Vandermonde<F>::points(&self) -> &[fgf::field::Elem<F>]
 pub fn structmat::Vandermonde<F>::rows(&self) -> usize
@@ -178,4 +179,5 @@ pub fn structmat::cauchy_inverse_coefficients_into_scratch<F: fgf::field::Field>
 pub fn structmat::cauchy_inverse_into_scratch<F: fgf::field::Field>(&mut [fgf::field::Elem<F>], &[fgf::field::Elem<F>], &[fgf::field::Elem<F>], &mut [fgf::field::Elem<F>]) -> core::result::Result<(), structmat::CollisionError>
 pub fn structmat::cauchy_row_combinations_into_scratch<F: fgf::field::Field>(&mut [fgf::field::Elem<F>], &mut [fgf::field::Elem<F>], &[fgf::field::Elem<F>], &[fgf::field::Elem<F>], &[fgf::field::Elem<F>], &mut [fgf::field::Elem<F>]) -> core::result::Result<(), structmat::CollisionError>
 pub const fn structmat::cauchy_scratch_len(usize) -> usize
+pub const fn structmat::vandermonde_scratch_len(usize) -> usize
 # external re-exports

@@ -6,6 +6,37 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Vandermonde::inverse_into_scratch` and `vandermonde_scratch_len` for
+  allocation-free Vandermonde inversion into caller-provided buffers.
+  [#10](https://github.com/nanithefkuc/structmat/issues/10),
+  [#11](https://github.com/nanithefkuc/structmat/issues/11).
+
+### Changed
+
+- Relax `fgf`, `gfm`, `poly-ring`, `criterion`, and `proptest` exact `=` pins
+  to three-component SemVer caret floors (`"4.4.0"`, `"2.2.2"`, `"2.2.0"`,
+  `"0.8.2"`, `"1.10.0"`), keeping `default-features = false` on `poly-ring`.
+  [#10](https://github.com/nanithefkuc/structmat/issues/10),
+  [#11](https://github.com/nanithefkuc/structmat/issues/11).
+- Skip unit-scale inversions and batch-invert non-unit multipliers in Cauchy
+  factor scaling.
+  [#10](https://github.com/nanithefkuc/structmat/issues/10).
+- Use one matrix-wide scalar inversion in
+  `Cauchy::inverse_into_matrix_scratch` on batched fields, matching
+  `Cauchy::inverse_into_scratch`.
+  [#10](https://github.com/nanithefkuc/structmat/issues/10).
+- Evaluate each extra-point denominator once per point in batched fused Cauchy
+  emission (for `k >= 2`), caching it in the destination row until the reverse
+  pass overwrites it, and skip trivial prefix/suffix products at `k == 1`.
+  [#10](https://github.com/nanithefkuc/structmat/issues/10).
+- Back `Vandermonde::inverse_into` and `Vandermonde::inverse_into_matrix` on
+  in-place master polynomial construction, synthetic division by `(x − x_i)`
+  with simultaneous Horner evaluation, and Montgomery batch inversion of the
+  normalizers.
+  [#11](https://github.com/nanithefkuc/structmat/issues/11).
+
 ## [1.0.2] - 2026-12-10
 
 ### Changed

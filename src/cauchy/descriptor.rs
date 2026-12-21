@@ -12,7 +12,7 @@ use gfm::dense::Matrix;
 
 use super::inverse::{
     SelectedFactors, check_scratch, emit_fused_batched, emit_inverse, emit_inverse_batched,
-    emit_inverse_batched_rows, emit_inverse_into_slice, node_denominator, node_products,
+    emit_inverse_batched_matrix, emit_inverse_into_slice, node_denominator, node_products,
     selected_factors, split_node_scratch, use_batched,
 };
 use crate::{CapacityError, CollisionAxis, CollisionError, ScaleAxis, ZeroScaleError};
@@ -1029,21 +1029,23 @@ impl<F: FieldBuffer> Cauchy<F> {
             (k, k),
             "cauchy inverse_into_matrix_scratch: output shape mismatch"
         );
-        let (factors, rest) =
-            self.whole_factors(k, scratch, "cauchy inverse_into_matrix_scratch")?;
+        let factors = self
+            .whole_factors(k, scratch, "cauchy inverse_into_matrix_scratch")?
+            .0;
         let (row_factors, col_factors) = factors.split_at_mut(k);
         if use_batched::<F>() {
-            // The matrix owns its own layout, so each row's `k` differences
-            // are batch-inverted through the prefix/suffix half of `scratch`
-            // instead of the output buffer.
-            emit_inverse_batched_rows::<F, _, _, _>(
+            // Mirror `emit_inverse_batched`: stage exclusive prefix products
+            // directly in `out`, so one matrix-wide scalar inversion serves
+            // all `k²` entries.
+            emit_inverse_batched_matrix::<F, _, _, _, _, _>(
                 k,
                 |i| self.row[i],
                 |j| self.col[j],
                 row_factors,
                 col_factors,
-                rest,
-                |j, i, v| out.set(j, i, v),
+                out,
+                Matrix::get,
+                Matrix::set,
             );
         } else {
             self.emit_inverse(row_factors, col_factors, |j, i, v| {

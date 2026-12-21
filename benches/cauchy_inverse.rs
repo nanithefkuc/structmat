@@ -22,7 +22,10 @@ use fgf::{
 };
 use gfm::dense::{Matrix, Ple};
 use std::hint::black_box;
-use structmat::{Cauchy, Vandermonde, cauchy_row_combinations_into_scratch, cauchy_scratch_len};
+use structmat::{
+    Cauchy, Vandermonde, cauchy_row_combinations_into_scratch, cauchy_scratch_len,
+    vandermonde_scratch_len,
+};
 
 /// GF(2^8) under the AES polynomial `0x11B`, the wire field of the
 /// characteristic-two fixtures.
@@ -125,8 +128,68 @@ fn bench_fused_erasure<F: Field>(c: &mut Criterion, field: &str) {
     group.finish();
 }
 
+/// Submatrix fused erasure geometry at `(k, r)`: unscaled `Cauchy::indexed`
+/// submatrix row combinations and column coefficients exercise both the
+/// unit-scale fast path and batched fused denominator caching.
+fn bench_cauchy_submatrix_fused<F: Field>(c: &mut Criterion, field: &str) {
+    let mut group = c.benchmark_group("cauchy_submatrix_fused");
+    for (k, r) in [(16usize, 4usize), (32, 8), (64, 8), (64, 16)] {
+        let base_rows: Vec<usize> = (0..r).collect();
+        let base_cols: Vec<usize> = (0..r).collect();
+        let extra: Vec<usize> = (r..k).collect();
+        let row_cauchy = Cauchy::<F>::indexed(k, r).expect("k + r within the field order");
+        let col_cauchy = Cauchy::<F>::indexed(r, k).expect("r + k within the field order");
+        let mut inverse = vec![Elem::<F>::ZERO; r * r];
+        let mut fused = vec![Elem::<F>::ZERO; (k - r) * r];
+        let mut scratch = vec![Elem::<F>::ZERO; cauchy_scratch_len(r)];
+
+        group.bench_with_input(
+            BenchmarkId::new(format!("{field}/row_combinations"), format!("{k}+{r}")),
+            &(k, r),
+            |b, _| {
+                b.iter(|| {
+                    row_cauchy
+                        .submatrix_row_combinations_into_scratch(
+                            &mut inverse,
+                            &mut fused,
+                            &base_rows,
+                            &base_cols,
+                            &extra,
+                            &mut scratch,
+                        )
+                        .expect("distinct selection");
+                    black_box(&inverse);
+                    black_box(&fused);
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new(format!("{field}/column_coefficients"), format!("{k}+{r}")),
+            &(k, r),
+            |b, _| {
+                b.iter(|| {
+                    col_cauchy
+                        .submatrix_column_coefficients_into_scratch(
+                            &mut inverse,
+                            &mut fused,
+                            &base_rows,
+                            &base_cols,
+                            &extra,
+                            &mut scratch,
+                        )
+                        .expect("distinct selection");
+                    black_box(&inverse);
+                    black_box(&fused);
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
 /// Full `n × n` Vandermonde inverse: the Lagrange closed form writing a slice
-/// and a dense matrix, against `Ple` writing the same `n × n` matrix.
+/// (allocating and caller-scratch) and a dense matrix, against `Ple` writing
+/// the same `n × n` matrix.
 fn bench_vandermonde_inverse<F: FieldBuffer>(c: &mut Criterion, field: &str) {
     let mut group = c.benchmark_group("vandermonde_inverse");
     for n in [4usize, 8, 16, 32] {
@@ -137,6 +200,7 @@ fn bench_vandermonde_inverse<F: FieldBuffer>(c: &mut Criterion, field: &str) {
         let mut mat = Matrix::<F>::zeros(n, n).unwrap();
         vandermonde.materialize_into_matrix(&mut mat);
         let mut out = vec![Elem::<F>::ZERO; n * n];
+        let mut scratch = vec![Elem::<F>::ZERO; vandermonde_scratch_len(n)];
         let mut mat_out = Matrix::<F>::zeros(n, n).unwrap();
         let mut ple = Ple::decompose(mat.clone());
 
@@ -146,6 +210,16 @@ fn bench_vandermonde_inverse<F: FieldBuffer>(c: &mut Criterion, field: &str) {
             |b, _| {
                 b.iter(|| {
                     vandermonde.inverse_into(&mut out);
+                    black_box(&out);
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new(format!("{field}/closed_form_scratch"), n),
+            &n,
+            |b, _| {
+                b.iter(|| {
+                    vandermonde.inverse_into_scratch(&mut out, &mut scratch);
                     black_box(&out);
                 });
             },
@@ -178,6 +252,9 @@ fn cauchy_inverse(c: &mut Criterion) {
     bench_fused_erasure::<Gf8B>(c, "gf2_8");
     bench_fused_erasure::<Mersenne31>(c, "m31");
     bench_fused_erasure::<Goldilocks>(c, "goldilocks");
+    bench_cauchy_submatrix_fused::<Gf8B>(c, "gf2_8");
+    bench_cauchy_submatrix_fused::<Mersenne31>(c, "m31");
+    bench_cauchy_submatrix_fused::<Goldilocks>(c, "goldilocks");
     bench_vandermonde_inverse::<Gf8B>(c, "gf2_8");
     bench_vandermonde_inverse::<Mersenne31>(c, "m31");
     bench_vandermonde_inverse::<Goldilocks>(c, "goldilocks");
