@@ -27,14 +27,30 @@
 
 use core::marker::PhantomData;
 
+use alloc::vec;
 use alloc::vec::Vec;
 
+use fgf::ops::batch_invert_assign_scratch;
 use fgf::{Elem, Field, FieldBuffer, FieldElem};
-use poly_ring::poly::Polynomial;
 
 use gfm::dense::Matrix;
 
 use crate::{CollisionAxis, CollisionError};
+
+/// Scratch element count needed by [`Vandermonde::inverse_into_scratch`] for
+/// an `n × n` matrix.
+///
+/// # Panics
+///
+/// Panics when `2 * n + 1` overflows `usize`.
+#[must_use]
+pub const fn vandermonde_scratch_len(n: usize) -> usize {
+    match n.checked_mul(2) {
+        // `usize::MAX` is odd, so `2 * n <= usize::MAX` leaves room for `+ 1`.
+        Some(twice) => twice + 1,
+        None => panic!("vandermonde_scratch_len: 2 * n + 1 overflows usize"),
+    }
+}
 
 /// An `n × n` Vandermonde matrix over field `F`, defined by `n` distinct
 /// evaluation points; `V[i][j] = x_i^j`.
@@ -148,6 +164,108 @@ impl<F: Field> Vandermonde<F> {
             }
         }
     }
+
+    /// Writes `V⁻¹` into `out` via Lagrange interpolation using
+    /// caller-provided `scratch`, `O(n²)`, row-major, without allocating.
+    ///
+    /// The Lagrange basis coefficient vectors are the **columns** of `V⁻¹`:
+    /// `out[j * n + i]` is the coefficient of `x^j` in `L_i(x)`, with `L_i`
+    /// the degree-`n−1` polynomial that is one at `x_i` and zero at the other
+    /// evaluation points. The monic master polynomial `∏_m (x − x_m)` is
+    /// formed in place inside `scratch`, each numerator `N_i = P / (x − x_i)`
+    /// and its normalizer `d_i = N_i(x_i)` are computed by synthetic division
+    /// with simultaneous Horner evaluation, and all `n` normalizers are
+    /// inverted in one batch through `fgf::ops::batch_invert_assign_scratch`.
+    ///
+    /// `out` must hold `n * n` elements and `scratch` at least
+    /// [`vandermonde_scratch_len`] elements.
+    ///
+    /// # Panics
+    ///
+    /// Panics, naming the operation and the offending operand, unless `out`
+    /// holds `n * n` elements and `scratch` holds at least
+    /// `vandermonde_scratch_len(n)` elements.
+    pub fn inverse_into_scratch(&self, out: &mut [Elem<F>], scratch: &mut [Elem<F>]) {
+        let n = self.points.len();
+        let area = n
+            .checked_mul(n)
+            .unwrap_or_else(|| panic!("vandermonde inverse_into_scratch: n * n overflows usize"));
+        assert_eq!(
+            out.len(),
+            area,
+            "vandermonde inverse_into_scratch: output has {} entries where n * n = {area} were required",
+            out.len()
+        );
+        let need = vandermonde_scratch_len(n);
+        assert!(
+            scratch.len() >= need,
+            "vandermonde inverse_into_scratch: scratch has {} elements where at least {need} are required",
+            scratch.len()
+        );
+        if n == 0 {
+            return;
+        }
+        self.inverse_columns_with_scratch(
+            out,
+            scratch,
+            |buf, j, i, value| buf[j * n + i] = value,
+            |buf, j, i, inv_di| buf[j * n + i] = buf[j * n + i].mul(inv_di),
+        );
+    }
+
+    /// Computes each unnormalized Lagrange numerator column through `set`,
+    /// batch-inverts all `n` normalizers `d_i = N_i(x_i)`, and scales every
+    /// entry through `scale`.
+    ///
+    /// `scratch` must hold at least [`vandermonde_scratch_len`] elements and
+    /// `self.points` must be non-empty.
+    fn inverse_columns_with_scratch<T: ?Sized>(
+        &self,
+        out: &mut T,
+        scratch: &mut [Elem<F>],
+        mut set: impl FnMut(&mut T, usize, usize, Elem<F>),
+        mut scale: impl FnMut(&mut T, usize, usize, Elem<F>),
+    ) {
+        let n = self.points.len();
+        let (master, normalizers) = scratch.split_at_mut(n + 1);
+        let normalizers = &mut normalizers[..n];
+
+        // Build the monic master polynomial P(x) = ∏_m (x − x_m) in place.
+        master[0] = Elem::<F>::ONE;
+        for (deg, &xm) in self.points.iter().enumerate() {
+            let neg_xm = xm.neg();
+            master[deg + 1] = master[deg];
+            for j in (1..=deg).rev() {
+                master[j] = master[j - 1].add(master[j].mul(neg_xm));
+            }
+            master[0] = master[0].mul(neg_xm);
+        }
+
+        // Synthetic division by (x − x_i) yields N_i(x) = P(x) / (x − x_i)
+        // while Horner evaluation accumulates d_i = N_i(x_i) in the same pass.
+        for (i, &xi) in self.points.iter().enumerate() {
+            let mut q = master[n];
+            set(out, n - 1, i, q);
+            let mut d = q;
+            for j in (0..n - 1).rev() {
+                q = master[j + 1].add(q.mul(xi));
+                set(out, j, i, q);
+                d = d.mul(xi).add(q);
+            }
+            debug_assert!(master[0].add(q.mul(xi)).is_zero());
+            normalizers[i] = d;
+        }
+
+        // `master` is dead after the synthetic divisions; its first `n` slots
+        // serve as the workspace for inverting all `n` nonzero normalizers.
+        batch_invert_assign_scratch::<F>(normalizers, &mut master[..n]);
+
+        for j in 0..n {
+            for (i, &inv_di) in normalizers.iter().enumerate() {
+                scale(out, j, i, inv_di);
+            }
+        }
+    }
 }
 
 impl<F: FieldBuffer> Vandermonde<F> {
@@ -178,7 +296,8 @@ impl<F: FieldBuffer> Vandermonde<F> {
     /// The Lagrange basis coefficient vectors are the **columns** of `V⁻¹`:
     /// `out[j * n + i]` is the coefficient of `x^j` in `L_i(x)`, with `L_i`
     /// the degree-`n−1` polynomial that is one at `x_i` and zero at the other
-    /// evaluation points. The master/quotient algebra comes from `poly-ring`.
+    /// evaluation points. Allocates a [`vandermonde_scratch_len`]-element
+    /// workspace and delegates to [`Vandermonde::inverse_into_scratch`].
     ///
     /// # Panics
     ///
@@ -195,15 +314,15 @@ impl<F: FieldBuffer> Vandermonde<F> {
             "vandermonde inverse_into: output has {} entries where n * n = {area} were required",
             out.len()
         );
-        self.inverse_columns(|i, inv_di, quotient| {
-            for (j, coefficient) in quotient.coefficients().enumerate() {
-                out[j * n + i] = coefficient.mul(inv_di);
-            }
-        });
+        if n == 0 {
+            return;
+        }
+        let mut scratch = vec![Elem::<F>::ZERO; vandermonde_scratch_len(n)];
+        self.inverse_into_scratch(out, &mut scratch);
     }
 
     /// Writes `V⁻¹` into the dense `gfm` matrix via Lagrange interpolation,
-    /// `O(n²)`, directly through `out.set`.
+    /// `O(n²)`, directly through `out.set` and `out.get`.
     ///
     /// # Panics
     ///
@@ -216,70 +335,14 @@ impl<F: FieldBuffer> Vandermonde<F> {
             (n, n),
             "vandermonde inverse_into_matrix: output shape mismatch"
         );
-        self.inverse_columns(|i, inv_di, quotient| {
-            for (j, coefficient) in quotient.coefficients().enumerate() {
-                out.set(j, i, coefficient.mul(inv_di));
-            }
+        if n == 0 {
+            return;
+        }
+        let mut scratch = vec![Elem::<F>::ZERO; vandermonde_scratch_len(n)];
+        self.inverse_columns_with_scratch(out, &mut scratch, Matrix::set, |mat, j, i, inv_di| {
+            let value = mat.get(j, i).mul(inv_di);
+            mat.set(j, i, value);
         });
-    }
-
-    /// Passes each Lagrange basis column to `emit` as its point index, the
-    /// inverse of its normalizer `d_i`, and the numerator `N_i = P / (x − x_i)`
-    /// whose scaled coefficients form the column.
-    ///
-    /// The master polynomial `P(x) = ∏_m (x − x_m)` is built once, and the
-    /// linear factor, product, quotient, and remainder are a fixed set of
-    /// `poly-ring` buffers reused across the points through `multiply_into`,
-    /// `set_coefficient`, and `div_rem_into`, so no polynomial is allocated
-    /// inside either loop.
-    fn inverse_columns(&self, mut emit: impl FnMut(usize, Elem<F>, &Polynomial<F>)) {
-        let n = self.points.len();
-        let mut master = Polynomial::<F>::zero();
-        let mut product = Polynomial::<F>::zero();
-        let mut linear = Polynomial::<F>::from_coefficients(&[Elem::<F>::ZERO, Elem::<F>::ONE])
-            .expect("linear factor x");
-        // The largest shape each reused buffer takes: the master and the
-        // product alternate through the swap and each reaches degree `n`
-        // (`n + 1` coefficients), the quotient degree `n - 1`, and the
-        // remainder degree zero. Reserving up front keeps both loops free
-        // of reallocation. `resize_coefficients` zero-fills, so the master
-        // constant term is written after the reservation.
-        master.resize_coefficients(n + 1).expect("master presize");
-        master.set_zero();
-        product.resize_coefficients(n + 1).expect("product presize");
-        product.set_zero();
-        master
-            .set_coefficient(0, Elem::<F>::ONE)
-            .expect("master constant");
-        for &xm in &self.points {
-            linear
-                .set_coefficient(0, xm.neg())
-                .expect("linear factor buffer");
-            master
-                .multiply_into(&linear, &mut product)
-                .expect("master product");
-            core::mem::swap(&mut master, &mut product);
-        }
-
-        // For each point, N_i(x) = P(x) / (x − x_i) and the normalizer
-        // d_i = N_i(x_i) = ∏_{m≠i}(x_i − x_m). The coefficient vector of
-        // N_i / d_i is column i of V⁻¹.
-        let mut quotient = Polynomial::<F>::zero();
-        let mut remainder = Polynomial::<F>::zero();
-        quotient.resize_coefficients(n).expect("quotient presize");
-        quotient.set_zero();
-        remainder.resize_coefficients(1).expect("remainder presize");
-        remainder.set_zero();
-        for (i, &xi) in self.points.iter().enumerate() {
-            linear
-                .set_coefficient(0, xi.neg())
-                .expect("linear factor buffer");
-            master
-                .div_rem_into(&linear, &mut quotient, &mut remainder)
-                .expect("exact linear factor");
-            debug_assert!(remainder.is_zero());
-            emit(i, quotient.evaluate(xi).inv(), &quotient);
-        }
     }
 }
 

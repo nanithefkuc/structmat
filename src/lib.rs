@@ -3,9 +3,9 @@
 //! `structmat` builds structured matrices — Cauchy and Vandermonde — and
 //! inverts them in closed form. It does not solve general systems: dense
 //! storage and the PLE elimination the closed forms are checked against come
-//! from `gfm`, field arithmetic from `fgf`, and the polynomial ring behind
-//! the Vandermonde inverse from `poly-ring`. Nothing here re-implements any
-//! of them.
+//! from `gfm`, and field arithmetic from `fgf`; `poly-ring` remains in the
+//! manifest with `default-features = false` so `butterfly-fft` never enters
+//! normal builds. Nothing here re-implements any of them.
 //!
 //! Every stable item is re-exported at this root; `internals` is the
 //! unstable, feature-gated surface with no compatibility promise.
@@ -169,4 +169,4 @@ pub use cauchy::{
     cauchy_row_combinations_into_scratch, cauchy_scratch_len,
 };
 pub use error::{CapacityError, CollisionAxis, CollisionError, ScaleAxis, ZeroScaleError};
-pub use vandermonde::Vandermonde;
+pub use vandermonde::{Vandermonde, vandermonde_scratch_len};

@@ -13,9 +13,10 @@ root `AGENTS.md`, `RULES.md`, and `CONTRIBUTING.md`).
 ## Scope & Tooling Quick Start
 
 `structmat` builds displacement-structured matrices (`Cauchy`, `Vandermonde`)
-and inverts them in closed form. Field arithmetic comes from `fgf`, dense
-storage and `Ple` elimination from `gfm`, and the polynomial ring for
-Vandermonde inversion from `poly-ring`. Never re-host any of them.
+and inverts them in closed form. Field arithmetic comes from `fgf` and dense
+storage and `Ple` elimination from `gfm`; `poly-ring` remains in the manifest
+with `default-features = false` so `butterfly-fft` never enters normal builds.
+Never re-host any of them.
 
 Run all build, test, and benchmark commands on a remote compute node (`U1`);
 run `just --list` for the exact recipe surface:
@@ -42,8 +43,8 @@ re-export-only facade with no stability promise.
 
 **Placement rules (first match):**
 1. Structured matrix, closed-form inverse/product kernel, submatrix selection,
-   scratch-size query (`cauchy_scratch_len`), or shared generic element op →
-   crate root.
+   scratch-size query (`cauchy_scratch_len`, `vandermonde_scratch_len`), or
+   shared generic element op → crate root.
 2. Benchmark/experiment slice-level form → `internals`.
 3. Condition-specific error type → crate root.
 4. Otherwise → stop and ask the maintainer.
@@ -83,10 +84,11 @@ unclassified.
 - **Vandermonde warning stays:** Document that raw Vandermonde submatrices can
   be singular and keep the concrete singular-submatrix witness test.
 - **`inv(0) == 0` is inherited:** Test pivots with `is_zero()`, never division.
-- **Dependencies & layering:** Exact-pinned `fgf`, `gfm`, and `poly-ring`
-  (`default-features = false` so `poly-ring/fft` and `butterfly-fft` never
-  enter the normal build graph — enforced by `just validate dep-graph`). Never
-  depend directly on `butterfly-fft`, `simdispatch`, or `archmage`.
+- **Dependencies & layering:** Three-component SemVer caret floors on `fgf`,
+  `gfm`, and `poly-ring` (`default-features = false` so `poly-ring/fft` and
+  `butterfly-fft` never enter the normal build graph — enforced by
+  `just validate dep-graph`). Never depend directly on `butterfly-fft`,
+  `simdispatch`, or `archmage`.
 - **Scalar-only & `no_std`:** `default = ["std"]`; no `simd` feature, no
   kernels, no dispatch surface (`TIERS` is empty).
 - **Unsafe / Miri / Coverage:** Library code enforces `#![forbid(unsafe_code)]`

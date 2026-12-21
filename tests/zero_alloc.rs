@@ -14,8 +14,8 @@ use fgf::binary::{AES, Polynomial};
 use fgf::prime::Mersenne31;
 use fgf::{Elem, FieldBuffer, FieldElem, FiniteField};
 use structmat::{
-    Cauchy, cauchy_inverse_coefficients_into_scratch, cauchy_inverse_into_scratch,
-    cauchy_row_combinations_into_scratch, cauchy_scratch_len,
+    Cauchy, Vandermonde, cauchy_inverse_coefficients_into_scratch, cauchy_inverse_into_scratch,
+    cauchy_row_combinations_into_scratch, cauchy_scratch_len, vandermonde_scratch_len,
 };
 
 /// GF(2^8) under the AES polynomial `0x11B`; at or below 256 elements, the
@@ -256,4 +256,36 @@ fn slice_cores_do_not_allocate<F: FieldBuffer>() {
 fn slice_cores_do_not_allocate_on_both_strategies() {
     slice_cores_do_not_allocate::<Gf8B>();
     slice_cores_do_not_allocate::<Mersenne31>();
+}
+
+/// `Vandermonde::inverse_into_scratch` allocates nothing across empty, unit,
+/// and general orders on both field families.
+fn vandermonde_inverse_into_scratch_does_not_allocate<F: FieldBuffer>() {
+    let _guard = TEST_LOCK
+        .lock()
+        .expect("zero-allocation test lock poisoned");
+    let cases: Vec<Vandermonde<F>> = [0usize, 1, 2, 5, 8]
+        .into_iter()
+        .map(|n| {
+            let points: Vec<Elem<F>> = (0..n as u128)
+                .map(|i| Elem::<F>::from_index(i).expect("index below the order"))
+                .collect();
+            Vandermonde::<F>::from_points(&points).expect("distinct points")
+        })
+        .collect();
+    let mut out = [Elem::<F>::ZERO; 64];
+    let mut scratch = vec![Elem::<F>::ZERO; vandermonde_scratch_len(8)];
+    let allocations = count_allocations(|| {
+        for v in &cases {
+            let n = v.rows();
+            v.inverse_into_scratch(&mut out[..n * n], &mut scratch);
+        }
+    });
+    assert_eq!(allocations, 0);
+}
+
+#[test]
+fn vandermonde_inverse_into_scratch_does_not_allocate_on_both_strategies() {
+    vandermonde_inverse_into_scratch_does_not_allocate::<Gf8B>();
+    vandermonde_inverse_into_scratch_does_not_allocate::<Mersenne31>();
 }

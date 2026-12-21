@@ -262,13 +262,50 @@ where
         lagrange_factors::<F, R, C>(k, row, col, factors)?;
     }
     let (row_factors, col_factors) = factors.split_at_mut(k);
-    for (i, factor) in row_factors.iter_mut().enumerate() {
-        *factor = factor.div(row_scale(i));
-    }
-    for (j, factor) in col_factors.iter_mut().enumerate() {
-        *factor = factor.div(col_scale(j));
+    if use_batched::<F>() {
+        apply_scales_batched::<F, RS>(k, row_factors, row_scale, rest);
+        apply_scales_batched::<F, CS>(k, col_factors, col_scale, rest);
+    } else {
+        for (i, factor) in row_factors.iter_mut().enumerate() {
+            let scale = row_scale(i);
+            if !scale.is_one() {
+                *factor = factor.div(scale);
+            }
+        }
+        for (j, factor) in col_factors.iter_mut().enumerate() {
+            let scale = col_scale(j);
+            if !scale.is_one() {
+                *factor = factor.div(scale);
+            }
+        }
     }
     Ok((factors, rest))
+}
+
+/// Divides `factors[..k]` by `scale(0..k)` on batched fields.
+///
+/// Unit-scale axes return without inverting anything; when any multiplier
+/// differs from [`Elem::ONE`], all `k` nonzero multipliers are inverted in a
+/// single batch through [`batch_invert_assign_scratch`] using `rest[..2k]`.
+fn apply_scales_batched<F, S>(k: usize, factors: &mut [Elem<F>], scale: S, rest: &mut [Elem<F>])
+where
+    F: Field,
+    S: Fn(usize) -> Elem<F>,
+{
+    let (scales, workspace) = rest.split_at_mut(k);
+    let scales = &mut scales[..k];
+    let mut any_non_one = false;
+    for (i, slot) in scales.iter_mut().enumerate() {
+        let s = scale(i);
+        any_non_one |= !s.is_one();
+        *slot = s;
+    }
+    if any_non_one {
+        batch_invert_assign_scratch::<F>(scales, &mut workspace[..k]);
+        for (factor, &inv_scale) in factors.iter_mut().zip(scales.iter()) {
+            *factor = factor.mul(inv_scale);
+        }
+    }
 }
 
 /// Emits `C⁻¹[j][i] = R_i · C_j / (y_j − x_i)` through `sink`, with
@@ -794,6 +831,9 @@ where
     R: Fn(usize) -> Elem<F>,
     C: Fn(usize) -> Elem<F>,
 {
+    if k == 0 {
+        return Ok(());
+    }
     // The reslice keeps the batch form's write set at the `2k` within-set
     // products.
     let factors = &mut factors[..2 * k];
@@ -891,6 +931,9 @@ pub(super) fn emit_inverse_batched<F, R, C>(
     R: Fn(usize) -> Elem<F>,
     C: Fn(usize) -> Elem<F>,
 {
+    if k == 0 {
+        return;
+    }
     let mut total = Elem::<F>::ONE;
     for j in 0..k {
         let y = col(j);
@@ -912,54 +955,73 @@ pub(super) fn emit_inverse_batched<F, R, C>(
     }
 }
 
-/// Emits `C⁻¹[j][i] = R_i · C_j / (y_j − x_i)` through a destination setter,
-/// batch-inverting each row's `k` differences through
-/// [`batch_invert_assign_scratch`]: the destination's layout is the caller's,
-/// so the differences occupy `rest[k..2k]` and the batch form's workspace
-/// `rest[..k]`. `rest` must hold at least `2 * k` elements.
-pub(super) fn emit_inverse_batched_rows<F, R, C, S>(
+/// Emits `C⁻¹[j][i] = R_i · C_j / (y_j − x_i)` through caller-supplied
+/// `get`/`set` accessors using one matrix-wide batch inversion of all `k²`
+/// differences, matching [`emit_inverse_batched`].
+///
+/// The exclusive prefix products occupy the destination through `set` in the
+/// forward pass and are read back through `get` during the reverse pass, so
+/// one scalar inversion serves the whole matrix without allocating or touching
+/// `scratch`. Every difference is nonzero: the factor computation has
+/// validated each row point against the whole column set.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_inverse_batched_matrix<F, T, R, C, G, S>(
     k: usize,
     row: R,
     col: C,
     row_factors: &[Elem<F>],
     col_factors: &[Elem<F>],
-    rest: &mut [Elem<F>],
+    out: &mut T,
+    get: G,
     mut set: S,
 ) where
     F: Field,
+    T: ?Sized,
     R: Fn(usize) -> Elem<F>,
     C: Fn(usize) -> Elem<F>,
-    S: FnMut(usize, usize, Elem<F>),
+    G: Fn(&T, usize, usize) -> Elem<F>,
+    S: FnMut(&mut T, usize, usize, Elem<F>),
 {
-    let (workspace, differences) = rest.split_at_mut(k);
-    // `rest` may exceed `2 * k`; the row's buffers are exactly `k` each.
-    let differences = &mut differences[..k];
-    for (j, &col_factor) in col_factors.iter().enumerate() {
+    if k == 0 {
+        return;
+    }
+    let mut total = Elem::<F>::ONE;
+    for j in 0..k {
         let y = col(j);
-        for (i, slot) in differences.iter_mut().enumerate() {
-            *slot = y.sub(row(i));
+        for i in 0..k {
+            set(out, j, i, total);
+            total = total.mul(y.sub(row(i)));
         }
-        batch_invert_assign_scratch::<F>(differences, workspace);
-        for (i, &difference_inv) in differences.iter().enumerate() {
-            set(j, i, row_factors[i].mul(col_factor).mul(difference_inv));
+    }
+    let mut suffix_inverse = total.inv();
+    for j in (0..k).rev() {
+        let y = col(j);
+        for i in (0..k).rev() {
+            let difference = y.sub(row(i));
+            let value = row_factors[i]
+                .mul(col_factors[j])
+                .mul(suffix_inverse.mul(get(out, j, i)));
+            set(out, j, i, value);
+            suffix_inverse = suffix_inverse.mul(difference);
         }
     }
 }
 
 /// Emits the fused rows of a batched form into `fused`, batch-inverting the
-/// per-extra-point denominators through the first entry of each row.
+/// per-extra-point denominators through the output rows in place.
 ///
 /// For the extra point `z = point(p)`, the row `p` of `fused` receives, at
 /// position `i`, the value
 /// `factor(p, i) · prefix(i) · suffix(i + 1) / denominator(z(p))`, where the
 /// prefix and suffix products exclude position `i` of the node set and
-/// `denominator(z)` is the extra point's product over the opposite set. The
-/// exclusive prefix products of the denominators occupy each row's first
-/// entry until the peeling pass reads it and writes the row's first value
-/// over it: a row starting at `p * k` never covers an earlier slot, since
-/// `p ≤ p * k` for `k ≥ 1` and each slot is read exactly once. An empty
-/// base selection (`k == 0`) has an empty fused destination and emits
-/// nothing.
+/// `denominator(z)` is the extra point's product over the opposite set. For
+/// `k >= 2`, the exclusive prefix product occupies `fused[p * k]` and the
+/// evaluated denominator is cached in `fused[p * k + 1]`, so each extra-point
+/// denominator is evaluated once and both slots are read before row `p` is
+/// overwritten. For `k == 1`, each row has a single slot, so the denominator
+/// is recomputed once in the reverse pass while skipping the trivial
+/// prefix/suffix products. An empty base selection (`k == 0`) or empty extra
+/// set (`extra_len == 0`) emits nothing.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_fused_batched<F, P, D, N, W>(
     k: usize,
@@ -978,19 +1040,37 @@ pub(super) fn emit_fused_batched<F, P, D, N, W>(
     N: Fn(usize) -> Elem<F>,
     W: Fn(usize, usize) -> Elem<F>,
 {
-    if k == 0 {
+    if k == 0 || extra_len == 0 {
+        return;
+    }
+    if k == 1 {
+        let mut total = Elem::<F>::ONE;
+        for (p, slot) in fused.iter_mut().enumerate().take(extra_len) {
+            *slot = total;
+            total = total.mul(denominator(point(p)));
+        }
+        let mut suffix_inverse = total.inv();
+        for p in (0..extra_len).rev() {
+            let z = point(p);
+            let denominator_inv = suffix_inverse.mul(fused[p]);
+            suffix_inverse = suffix_inverse.mul(denominator(z));
+            fused[p] = factor(p, 0).mul(denominator_inv);
+        }
         return;
     }
     let mut total = Elem::<F>::ONE;
     for p in 0..extra_len {
+        let d = denominator(point(p));
         fused[p * k] = total;
-        total = total.mul(denominator(point(p)));
+        fused[p * k + 1] = d;
+        total = total.mul(d);
     }
     let mut suffix_inverse = total.inv();
     for p in (0..extra_len).rev() {
         let z = point(p);
+        let d = fused[p * k + 1];
         let denominator_inv = suffix_inverse.mul(fused[p * k]);
-        suffix_inverse = suffix_inverse.mul(denominator(z));
+        suffix_inverse = suffix_inverse.mul(d);
         node_products::<F, _>(k, &node, z, prefix, suffix);
         for i in 0..k {
             fused[p * k + i] = factor(p, i)
