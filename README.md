@@ -100,7 +100,7 @@ copy of each.
 
 ```toml
 [dependencies]
-structmat = "=1.0.2"
+structmat = "1.2.0"
 fgf = "=4.4.0"
 # Match these pins if your crate also depends on gfm or poly-ring directly:
 # gfm = "=2.2.2"
