@@ -394,9 +394,9 @@ impl<F: Field> Cauchy<F> {
     /// Panics, naming the operation and the offending operand, unless `out`
     /// holds `rows * cols` elements.
     pub fn materialize_into(&self, out: &mut [Elem<F>]) {
-        let area = self
-            .rows()
-            .checked_mul(self.cols())
+        let (rows, cols) = (self.rows(), self.cols());
+        let area = rows
+            .checked_mul(cols)
             .unwrap_or_else(|| panic!("cauchy materialize_into: rows * cols overflows usize"));
         assert_eq!(
             out.len(),
@@ -404,9 +404,115 @@ impl<F: Field> Cauchy<F> {
             "cauchy materialize_into: output has {} entries where rows * cols = {area} were required",
             out.len()
         );
-        for i in 0..self.rows() {
-            for j in 0..self.cols() {
-                out[i * self.cols() + j] = self.coefficient(i, j);
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        if use_batched::<F>() {
+            self.emit_cauchy_batched_indexed(
+                out,
+                |buf, i, j| buf[i * cols + j],
+                |buf, i, j, value| buf[i * cols + j] = value,
+            );
+        } else {
+            let unscaled_cols = self.col_scales.iter().all(|s| s.is_one());
+            let col_pts = &self.col[..cols];
+            let col_sc = &self.col_scales[..cols];
+            for (i, row) in out.chunks_exact_mut(cols).enumerate() {
+                let x = self.row[i];
+                let r = self.row_scales[i];
+                match (r.is_one(), unscaled_cols) {
+                    (true, true) => {
+                        for (dst, &y) in row.iter_mut().zip(col_pts) {
+                            *dst = x.sub(y).inv();
+                        }
+                    }
+                    (false, true) => {
+                        for (dst, &y) in row.iter_mut().zip(col_pts) {
+                            *dst = r.mul(x.sub(y).inv());
+                        }
+                    }
+                    (true, false) => {
+                        for ((dst, &y), &s) in row.iter_mut().zip(col_pts).zip(col_sc) {
+                            *dst = s.mul(x.sub(y).inv());
+                        }
+                    }
+                    (false, false) => {
+                        for ((dst, &y), &s) in row.iter_mut().zip(col_pts).zip(col_sc) {
+                            *dst = r.mul(s).mul(x.sub(y).inv());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Emits the full `rows × cols` matrix through caller-supplied `get`/`set`
+    /// accessors using one matrix-wide batch inversion of all `rows * cols`
+    /// differences.
+    ///
+    /// The exclusive prefix products occupy the destination through `set` in
+    /// the forward pass and are read back through `get` during the reverse
+    /// pass, so one scalar inversion serves the whole matrix with no
+    /// allocation and no scratch. Every difference is nonzero because the row
+    /// and column point sets are disjoint by construction.
+    fn emit_cauchy_batched_indexed<T, G, S>(&self, out: &mut T, get: G, mut set: S)
+    where
+        T: ?Sized,
+        G: Fn(&T, usize, usize) -> Elem<F>,
+        S: FnMut(&mut T, usize, usize, Elem<F>),
+    {
+        let (rows, cols) = (self.rows(), self.cols());
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        let mut total = Elem::<F>::ONE;
+        for i in 0..rows {
+            let x = self.row[i];
+            for (j, &y) in self.col.iter().enumerate() {
+                set(out, i, j, total);
+                total = total.mul(x.sub(y));
+            }
+        }
+        let mut suffix_inverse = total.inv();
+        let unscaled_cols = self.col_scales.iter().all(|s| s.is_one());
+        let col_pts = &self.col[..cols];
+        let col_sc = &self.col_scales[..cols];
+        for i in (0..rows).rev() {
+            let x = self.row[i];
+            let r = self.row_scales[i];
+            match (r.is_one(), unscaled_cols) {
+                (true, true) => {
+                    for j in (0..cols).rev() {
+                        let difference = x.sub(col_pts[j]);
+                        let inv_diff = suffix_inverse.mul(get(out, i, j));
+                        set(out, i, j, inv_diff);
+                        suffix_inverse = suffix_inverse.mul(difference);
+                    }
+                }
+                (false, true) => {
+                    for j in (0..cols).rev() {
+                        let difference = x.sub(col_pts[j]);
+                        let inv_diff = suffix_inverse.mul(get(out, i, j));
+                        set(out, i, j, r.mul(inv_diff));
+                        suffix_inverse = suffix_inverse.mul(difference);
+                    }
+                }
+                (true, false) => {
+                    for j in (0..cols).rev() {
+                        let difference = x.sub(col_pts[j]);
+                        let inv_diff = suffix_inverse.mul(get(out, i, j));
+                        set(out, i, j, col_sc[j].mul(inv_diff));
+                        suffix_inverse = suffix_inverse.mul(difference);
+                    }
+                }
+                (false, false) => {
+                    for j in (0..cols).rev() {
+                        let difference = x.sub(col_pts[j]);
+                        let inv_diff = suffix_inverse.mul(get(out, i, j));
+                        set(out, i, j, r.mul(col_sc[j]).mul(inv_diff));
+                        suffix_inverse = suffix_inverse.mul(difference);
+                    }
+                }
             }
         }
     }
@@ -722,13 +828,14 @@ impl<F: Field> Cauchy<F> {
         let col = |j: usize| self.col[base_cols[j]];
         emit_inverse_batched::<F, _, _>(k, row, col, row_factors, col_factors, inverse);
         let (prefix, suffix) = split_node_scratch::<F>(k, rest);
-        emit_fused_batched::<F, _, _, _, _>(
+        emit_fused_batched::<F, _, _, _, _, _>(
             k,
             extra_rows.len(),
             |p| self.row[extra_rows[p]],
             |z| node_denominator::<F, _>(z, k, col),
             row,
-            |p, i| row_factors[i].mul(self.row_scales[extra_rows[p]]),
+            |i| row_factors[i],
+            |p| self.row_scales[extra_rows[p]],
             row_combinations,
             prefix,
             suffix,
@@ -760,12 +867,12 @@ impl<F: Field> Cauchy<F> {
             let z = self.row[position];
             // ∏_h (z − y_h) over the selected columns: nonzero, since the
             // row and column point sets are disjoint.
-            let denominator_inv = node_denominator::<F, _>(z, k, col).inv();
-            node_products::<F, _>(k, row, z, prefix, suffix);
             let scale = self.row_scales[position];
+            let inv = node_denominator::<F, _>(z, k, col).inv();
+            let denominator_inv = if scale.is_one() { inv } else { inv.mul(scale) };
+            node_products::<F, _>(k, row, z, prefix, suffix);
             for i in 0..k {
                 row_combinations[p * k + i] = row_factors[i]
-                    .mul(scale)
                     .mul(prefix[i])
                     .mul(suffix[i + 1])
                     .mul(denominator_inv);
@@ -886,13 +993,14 @@ impl<F: Field> Cauchy<F> {
         let col = |j: usize| self.col[base_cols[j]];
         emit_inverse_batched::<F, _, _>(k, row, col, row_factors, col_factors, inverse);
         let (prefix, suffix) = split_node_scratch::<F>(k, rest);
-        emit_fused_batched::<F, _, _, _, _>(
+        emit_fused_batched::<F, _, _, _, _, _>(
             k,
             extra_cols.len(),
             |t| self.col[extra_cols[t]],
             |z| node_denominator::<F, _>(z, k, row),
             col,
-            |t, j| col_factors[j].mul(self.col_scales[extra_cols[t]]),
+            |j| col_factors[j],
+            |t| self.col_scales[extra_cols[t]],
             col_coefficients,
             prefix,
             suffix,
@@ -924,12 +1032,12 @@ impl<F: Field> Cauchy<F> {
             let z = self.col[position];
             // ∏_l (z − x_l) over the selected rows: nonzero, since the row
             // and column point sets are disjoint.
-            let row_product_inv = node_denominator::<F, _>(z, k, row).inv();
-            node_products::<F, _>(k, col, z, prefix, suffix);
             let scale = self.col_scales[position];
+            let inv = node_denominator::<F, _>(z, k, row).inv();
+            let row_product_inv = if scale.is_one() { inv } else { inv.mul(scale) };
+            node_products::<F, _>(k, col, z, prefix, suffix);
             for j in 0..k {
                 col_coefficients[t * k + j] = col_factors[j]
-                    .mul(scale)
                     .mul(prefix[j])
                     .mul(suffix[j + 1])
                     .mul(row_product_inv);
@@ -982,14 +1090,132 @@ impl<F: FieldBuffer> Cauchy<F> {
     /// Panics, naming the operation and the offending operand, unless `out`
     /// is `rows × cols`.
     pub fn materialize_into_matrix(&self, out: &mut Matrix<F>) {
+        let (rows, cols) = (self.rows(), self.cols());
         assert_eq!(
             (out.rows(), out.cols()),
-            (self.rows(), self.cols()),
+            (rows, cols),
             "cauchy materialize_into_matrix: output shape mismatch"
         );
-        for i in 0..self.rows() {
-            for j in 0..self.cols() {
-                out.set(i, j, self.coefficient(i, j));
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        if use_batched::<F>() {
+            self.emit_cauchy_batched_indexed(out, Matrix::get, Matrix::set);
+        } else {
+            let unscaled_cols = self.col_scales.iter().all(|s| s.is_one());
+            let col_pts = &self.col[..cols];
+            let col_sc = &self.col_scales[..cols];
+            for i in 0..rows {
+                let x = self.row[i];
+                let r = self.row_scales[i];
+                match (r.is_one(), unscaled_cols) {
+                    (true, true) => {
+                        for (j, &y) in col_pts.iter().enumerate() {
+                            out.set(i, j, x.sub(y).inv());
+                        }
+                    }
+                    (false, true) => {
+                        for (j, &y) in col_pts.iter().enumerate() {
+                            out.set(i, j, r.mul(x.sub(y).inv()));
+                        }
+                    }
+                    (true, false) => {
+                        for (j, (&y, &s)) in col_pts.iter().zip(col_sc).enumerate() {
+                            out.set(i, j, s.mul(x.sub(y).inv()));
+                        }
+                    }
+                    (false, false) => {
+                        for (j, (&y, &s)) in col_pts.iter().zip(col_sc).enumerate() {
+                            out.set(i, j, r.mul(s).mul(x.sub(y).inv()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes the full `k × m` matrix as row-major packed little-endian byte
+    /// lanes into `out`, with each row starting at a multiple of `row_stride`
+    /// bytes.
+    ///
+    /// For each row `i`, only the canonical packed lanes
+    /// `&mut row[..self.cols() * F::BYTES]` are written, matching
+    /// `fgf::ops::pack` on the row's elements; any trailing padding bytes
+    /// `row[self.cols() * F::BYTES..row_stride]` are left untouched. No
+    /// allocation is performed and no scratch buffer is required.
+    ///
+    /// # Panics
+    ///
+    /// Panics, naming the operation and the offending operand, if
+    /// `cols * F::BYTES` or `rows * row_stride` overflows `usize`, if
+    /// `row_stride < cols * F::BYTES`, or if `out.len() != rows * row_stride`.
+    pub fn materialize_into_packed_rows(&self, out: &mut [u8], row_stride: usize) {
+        const OPERATION: &str = "cauchy materialize_into_packed_rows";
+        let (rows, cols) = (self.rows(), self.cols());
+        let width = F::BYTES;
+        let row_bytes = cols
+            .checked_mul(width)
+            .unwrap_or_else(|| panic!("{OPERATION}: cols * F::BYTES overflows usize"));
+        assert!(
+            row_stride >= row_bytes,
+            "{OPERATION}: row_stride {row_stride} is below row width {row_bytes} bytes"
+        );
+        let total_bytes = rows
+            .checked_mul(row_stride)
+            .unwrap_or_else(|| panic!("{OPERATION}: rows * row_stride overflows usize"));
+        assert_eq!(
+            out.len(),
+            total_bytes,
+            "{OPERATION}: output has {} bytes where rows * row_stride = {total_bytes} were required",
+            out.len()
+        );
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        if use_batched::<F>() {
+            self.emit_cauchy_batched_indexed(
+                out,
+                |buf, i, j| {
+                    let offset = i * row_stride + j * width;
+                    F::decode(&buf[offset..offset + width])
+                },
+                |buf, i, j, value| {
+                    let offset = i * row_stride + j * width;
+                    F::encode(&mut buf[offset..offset + width], value);
+                },
+            );
+        } else {
+            let unscaled_cols = self.col_scales.iter().all(|s| s.is_one());
+            let col_pts = &self.col[..cols];
+            let col_sc = &self.col_scales[..cols];
+            for i in 0..rows {
+                let x = self.row[i];
+                let r = self.row_scales[i];
+                let row = &mut out[i * row_stride..i * row_stride + row_bytes];
+                match (r.is_one(), unscaled_cols) {
+                    (true, true) => {
+                        for (dst, &y) in row.chunks_exact_mut(width).zip(col_pts) {
+                            F::encode(dst, x.sub(y).inv());
+                        }
+                    }
+                    (false, true) => {
+                        for (dst, &y) in row.chunks_exact_mut(width).zip(col_pts) {
+                            F::encode(dst, r.mul(x.sub(y).inv()));
+                        }
+                    }
+                    (true, false) => {
+                        for ((dst, &y), &s) in row.chunks_exact_mut(width).zip(col_pts).zip(col_sc)
+                        {
+                            F::encode(dst, s.mul(x.sub(y).inv()));
+                        }
+                    }
+                    (false, false) => {
+                        for ((dst, &y), &s) in row.chunks_exact_mut(width).zip(col_pts).zip(col_sc)
+                        {
+                            F::encode(dst, r.mul(s).mul(x.sub(y).inv()));
+                        }
+                    }
+                }
             }
         }
     }

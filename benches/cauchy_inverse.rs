@@ -17,7 +17,8 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use fgf::{
     Elem, Field, FieldBuffer, FieldElem, FiniteField,
-    binary::{AES, Polynomial},
+    binary::{AES, Polynomial, Rijndael16},
+    extension::Extension,
     prime::{Goldilocks, Mersenne31},
 };
 use gfm::dense::{Matrix, Ple};
@@ -30,6 +31,9 @@ use structmat::{
 /// GF(2^8) under the AES polynomial `0x11B`, the wire field of the
 /// characteristic-two fixtures.
 type Gf8B = FiniteField<2, 8, Polynomial<AES>>;
+
+/// GF(2^16) as a degree-two tower over `Rijndael16`.
+type Gf16 = FiniteField<2, 16, Extension<Rijndael16, 2>>;
 
 /// Refills `ple`'s storage with `mat`, row by row.
 fn refill<F: FieldBuffer>(ple: &mut Ple<F>, mat: &Matrix<F>) {
@@ -183,6 +187,123 @@ fn bench_cauchy_submatrix_fused<F: Field>(c: &mut Criterion, field: &str) {
                 });
             },
         );
+        let non_unit_scales = |len: usize, offset: u128| -> Vec<Elem<F>> {
+            (0..len as u128)
+                .map(|i| {
+                    Elem::<F>::from_index((i + offset) % (F::ORDER - 2) + 2)
+                        .expect("nonzero non-unit multiplier")
+                })
+                .collect()
+        };
+        let scaled_row_cauchy = row_cauchy
+            .with_scales(&non_unit_scales(k, 2), &non_unit_scales(r, 90))
+            .expect("nonzero multipliers");
+        let scaled_col_cauchy = col_cauchy
+            .with_scales(&non_unit_scales(r, 2), &non_unit_scales(k, 90))
+            .expect("nonzero multipliers");
+        group.bench_with_input(
+            BenchmarkId::new(
+                format!("{field}/row_combinations_scaled"),
+                format!("{k}+{r}"),
+            ),
+            &(k, r),
+            |b, _| {
+                b.iter(|| {
+                    scaled_row_cauchy
+                        .submatrix_row_combinations_into_scratch(
+                            &mut inverse,
+                            &mut fused,
+                            &base_rows,
+                            &base_cols,
+                            &extra,
+                            &mut scratch,
+                        )
+                        .expect("distinct selection");
+                    black_box(&inverse);
+                    black_box(&fused);
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new(
+                format!("{field}/column_coefficients_scaled"),
+                format!("{k}+{r}"),
+            ),
+            &(k, r),
+            |b, _| {
+                b.iter(|| {
+                    scaled_col_cauchy
+                        .submatrix_column_coefficients_into_scratch(
+                            &mut inverse,
+                            &mut fused,
+                            &base_rows,
+                            &base_cols,
+                            &extra,
+                            &mut scratch,
+                        )
+                        .expect("distinct selection");
+                    black_box(&inverse);
+                    black_box(&fused);
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
+/// Rectangular Cauchy materialization into a slice, a dense `gfm` matrix, a
+/// slice followed by `fgf::ops::pack`, and packed rows directly.
+fn bench_cauchy_materialize<F: FieldBuffer>(c: &mut Criterion, field: &str) {
+    let mut group = c.benchmark_group("cauchy_materialize");
+    for (rows, cols) in [(8usize, 32usize), (32, 223), (64, 128)] {
+        let cauchy = Cauchy::<F>::indexed(rows, cols).expect("rows + cols within the field order");
+        let shape = format!("{rows}x{cols}");
+        let row_stride = cols * F::BYTES;
+        let mut slice = vec![Elem::<F>::ZERO; rows * cols];
+        let mut mat = Matrix::<F>::zeros(rows, cols).unwrap();
+        let mut packed = vec![0u8; rows * row_stride];
+
+        group.bench_with_input(
+            BenchmarkId::new(format!("{field}/materialize_into"), &shape),
+            &(rows, cols),
+            |b, _| {
+                b.iter(|| {
+                    cauchy.materialize_into(&mut slice);
+                    black_box(&slice);
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new(format!("{field}/materialize_into_matrix"), &shape),
+            &(rows, cols),
+            |b, _| {
+                b.iter(|| {
+                    cauchy.materialize_into_matrix(&mut mat);
+                    black_box(&mat);
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new(format!("{field}/materialize_into_plus_pack"), &shape),
+            &(rows, cols),
+            |b, _| {
+                b.iter(|| {
+                    cauchy.materialize_into(&mut slice);
+                    fgf::ops::pack::<F>(&mut packed, &slice);
+                    black_box(&packed);
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new(format!("{field}/materialize_into_packed_rows"), &shape),
+            &(rows, cols),
+            |b, _| {
+                b.iter(|| {
+                    cauchy.materialize_into_packed_rows(&mut packed, row_stride);
+                    black_box(&packed);
+                });
+            },
+        );
     }
     group.finish();
 }
@@ -255,6 +376,10 @@ fn cauchy_inverse(c: &mut Criterion) {
     bench_cauchy_submatrix_fused::<Gf8B>(c, "gf2_8");
     bench_cauchy_submatrix_fused::<Mersenne31>(c, "m31");
     bench_cauchy_submatrix_fused::<Goldilocks>(c, "goldilocks");
+    bench_cauchy_materialize::<Gf8B>(c, "gf2_8");
+    bench_cauchy_materialize::<Gf16>(c, "gf16");
+    bench_cauchy_materialize::<Mersenne31>(c, "m31");
+    bench_cauchy_materialize::<Goldilocks>(c, "goldilocks");
     bench_vandermonde_inverse::<Gf8B>(c, "gf2_8");
     bench_vandermonde_inverse::<Mersenne31>(c, "m31");
     bench_vandermonde_inverse::<Goldilocks>(c, "goldilocks");
