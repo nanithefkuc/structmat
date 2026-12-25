@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-25
+
 ### Added
 
 - `Cauchy::materialize_into_packed_rows(&self, out: &mut [u8], row_stride: usize)`
