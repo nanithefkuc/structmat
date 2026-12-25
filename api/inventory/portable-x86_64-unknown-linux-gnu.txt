@@ -90,6 +90,7 @@ pub fn structmat::Cauchy<F>::with_scales(self, &[fgf::field::Elem<F>], &[fgf::fi
 impl<F: fgf::field::FieldBuffer> structmat::Cauchy<F>
 pub fn structmat::Cauchy<F>::inverse_into_matrix_scratch(&self, &mut gfm::dense::matrix::Matrix<F>, &mut [fgf::field::Elem<F>]) -> core::result::Result<(), structmat::CollisionError>
 pub fn structmat::Cauchy<F>::materialize_into_matrix(&self, &mut gfm::dense::matrix::Matrix<F>)
+pub fn structmat::Cauchy<F>::materialize_into_packed_rows(&self, &mut [u8], usize)
 impl<F: fgf::field::Field> core::clone::Clone for structmat::Cauchy<F>
 pub fn structmat::Cauchy<F>::clone(&self) -> Self
 impl<F: fgf::field::Field> core::fmt::Debug for structmat::Cauchy<F>

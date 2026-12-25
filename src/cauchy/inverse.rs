@@ -50,15 +50,19 @@
 //! record is this crate's `BENCHMARKS.md`.
 
 use fgf::ops::batch_invert_assign_scratch;
+use fgf::prime::PrimeIdentity;
 use fgf::{Elem, Field, FieldElem};
 
 use crate::{CollisionAxis, CollisionError};
 
 /// Whether the cores of this module use the batch-inverting strategy for
-/// field `F`: above 256 elements. The threshold is a measured decision; its
-/// record is this crate's `BENCHMARKS.md`.
+/// field `F`: above 256 elements, excluding characteristic-two fields up to
+/// order 65,536 where direct inversion remains cheaper than batched products.
+/// The threshold is a measured decision; its record is this crate's
+/// `BENCHMARKS.md`.
 pub(super) const fn use_batched<F: Field>() -> bool {
     F::ORDER > 256
+        && !(<F::Characteristic as PrimeIdentity>::CHARACTERISTIC == 2 && F::ORDER <= 65_536)
 }
 
 /// Scratch element count the slice-level Cauchy inverse cores need for a
@@ -641,13 +645,14 @@ fn coefficients_batched<F: Field>(
     check_extra_columns::<F>(k, row, extra)?;
     emit_inverse_batched::<F, _, _>(k, |i| row[i], |j| col[j], row_factors, col_factors, inverse);
     let (prefix, suffix) = split_node_scratch::<F>(k, rest);
-    emit_fused_batched::<F, _, _, _, _>(
+    emit_fused_batched::<F, _, _, _, _, _>(
         k,
         extra.len(),
         |p| extra[p],
         |z| node_denominator::<F, _>(z, k, |l| row[l]),
         |j| col[j],
-        |_, j| col_factors[j],
+        |j| col_factors[j],
+        |_| Elem::<F>::ONE,
         extra_coefficients,
         prefix,
         suffix,
@@ -782,13 +787,14 @@ fn row_combinations_batched<F: Field>(
     check_extra_rows::<F>(k, col, extra_rows)?;
     emit_inverse_batched::<F, _, _>(k, |i| row[i], |j| col[j], row_factors, col_factors, inverse);
     let (prefix, suffix) = split_node_scratch::<F>(k, rest);
-    emit_fused_batched::<F, _, _, _, _>(
+    emit_fused_batched::<F, _, _, _, _, _>(
         k,
         extra_rows.len(),
         |p| extra_rows[p],
         |z| node_denominator::<F, _>(z, k, |h| col[h]),
         |i| row[i],
-        |_, i| row_factors[i],
+        |i| row_factors[i],
+        |_| Elem::<F>::ONE,
         row_combinations,
         prefix,
         suffix,
@@ -1012,24 +1018,27 @@ pub(super) fn emit_inverse_batched_matrix<F, T, R, C, G, S>(
 ///
 /// For the extra point `z = point(p)`, the row `p` of `fused` receives, at
 /// position `i`, the value
-/// `factor(p, i) · prefix(i) · suffix(i + 1) / denominator(z(p))`, where the
-/// prefix and suffix products exclude position `i` of the node set and
-/// `denominator(z)` is the extra point's product over the opposite set. For
-/// `k >= 2`, the exclusive prefix product occupies `fused[p * k]` and the
-/// evaluated denominator is cached in `fused[p * k + 1]`, so each extra-point
-/// denominator is evaluated once and both slots are read before row `p` is
-/// overwritten. For `k == 1`, each row has a single slot, so the denominator
-/// is recomputed once in the reverse pass while skipping the trivial
-/// prefix/suffix products. An empty base selection (`k == 0`) or empty extra
-/// set (`extra_len == 0`) emits nothing.
+/// `factor(i) · extra_scale(p) · prefix(i) · suffix(i + 1) / denominator(z(p))`,
+/// where the prefix and suffix products exclude position `i` of the node set
+/// and `denominator(z)` is the extra point's product over the opposite set.
+/// `extra_scale(p)` is folded once per extra point into the inverted
+/// denominator (skipping unit multiplications). For `k >= 2`, the exclusive
+/// prefix product occupies `fused[p * k]` and the evaluated denominator is
+/// cached in `fused[p * k + 1]`, so each extra-point denominator is evaluated
+/// once and both slots are read before row `p` is overwritten. For `k == 1`,
+/// each row has a single slot, so the denominator is recomputed once in the
+/// reverse pass while skipping the trivial prefix/suffix products. An empty
+/// base selection (`k == 0`) or empty extra set (`extra_len == 0`) emits
+/// nothing.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_fused_batched<F, P, D, N, W>(
+pub(super) fn emit_fused_batched<F, P, D, N, W, S>(
     k: usize,
     extra_len: usize,
     point: P,
     denominator: D,
     node: N,
     factor: W,
+    extra_scale: S,
     fused: &mut [Elem<F>],
     prefix: &mut [Elem<F>],
     suffix: &mut [Elem<F>],
@@ -1038,7 +1047,8 @@ pub(super) fn emit_fused_batched<F, P, D, N, W>(
     P: Fn(usize) -> Elem<F>,
     D: Fn(Elem<F>) -> Elem<F>,
     N: Fn(usize) -> Elem<F>,
-    W: Fn(usize, usize) -> Elem<F>,
+    W: Fn(usize) -> Elem<F>,
+    S: Fn(usize) -> Elem<F>,
 {
     if k == 0 || extra_len == 0 {
         return;
@@ -1052,9 +1062,15 @@ pub(super) fn emit_fused_batched<F, P, D, N, W>(
         let mut suffix_inverse = total.inv();
         for p in (0..extra_len).rev() {
             let z = point(p);
+            let scale = extra_scale(p);
             let denominator_inv = suffix_inverse.mul(fused[p]);
             suffix_inverse = suffix_inverse.mul(denominator(z));
-            fused[p] = factor(p, 0).mul(denominator_inv);
+            let scaled_inv = if scale.is_one() {
+                denominator_inv
+            } else {
+                denominator_inv.mul(scale)
+            };
+            fused[p] = factor(0).mul(scaled_inv);
         }
         return;
     }
@@ -1068,15 +1084,18 @@ pub(super) fn emit_fused_batched<F, P, D, N, W>(
     let mut suffix_inverse = total.inv();
     for p in (0..extra_len).rev() {
         let z = point(p);
+        let scale = extra_scale(p);
         let d = fused[p * k + 1];
         let denominator_inv = suffix_inverse.mul(fused[p * k]);
         suffix_inverse = suffix_inverse.mul(d);
+        let scaled_inv = if scale.is_one() {
+            denominator_inv
+        } else {
+            denominator_inv.mul(scale)
+        };
         node_products::<F, _>(k, &node, z, prefix, suffix);
         for i in 0..k {
-            fused[p * k + i] = factor(p, i)
-                .mul(prefix[i])
-                .mul(suffix[i + 1])
-                .mul(denominator_inv);
+            fused[p * k + i] = factor(i).mul(prefix[i]).mul(suffix[i + 1]).mul(scaled_inv);
         }
     }
 }

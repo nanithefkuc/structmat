@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Cauchy::materialize_into_packed_rows(&self, out: &mut [u8], row_stride: usize)`
+  for allocation-free, scratch-free materialization directly into row-major
+  packed little-endian byte lanes while leaving tail padding bytes untouched.
+
+### Changed
+
+- Batch `Cauchy::materialize_into` and `Cauchy::materialize_into_matrix` in
+  place via Montgomery prefix-product inversion on batched fields (using one
+  scalar inversion with no allocation or scratch), hoist row point and row
+  scale with unit-scale multiply skips on elementwise fields, and share a
+  private indexed emission helper across all three materialization forms.
+- Hoist extra-point multipliers out of the inner loop in
+  `Cauchy::submatrix_row_combinations_into_scratch` and
+  `Cauchy::submatrix_column_coefficients_into_scratch`, folding each
+  multiplier once per extra point into the inverted denominator and skipping
+  unit multiplications.
+  [#14](https://github.com/nanithefkuc/structmat/issues/14).
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

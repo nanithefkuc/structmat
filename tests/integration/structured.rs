@@ -2289,6 +2289,14 @@ fn destinations_are_fully_overwritten() {
         writes_every_matrix_entry::<F>("cauchy materialize_into_matrix", 5, 6, |out| {
             cauchy.materialize_into_matrix(out)
         });
+        {
+            let row_stride = 6 * F::BYTES;
+            let mut clean = vec![0u8; 5 * row_stride];
+            cauchy.materialize_into_packed_rows(&mut clean, row_stride);
+            let mut dirty = vec![0xA5u8; 5 * row_stride];
+            cauchy.materialize_into_packed_rows(&mut dirty, row_stride);
+            assert_eq!(dirty, clean, "cauchy materialize_into_packed_rows");
+        }
         writes_every_entry::<F>("cauchy inverse_into_scratch", 9, |out| {
             square
                 .inverse_into_scratch(out, &mut scratch)
@@ -2521,4 +2529,174 @@ fn scratch_is_reused_across_changing_selections() {
     }
     check::<Gf8B>();
     check::<Mersenne31>();
+}
+
+/// Checks `materialize_into`, `materialize_into_matrix`, and
+/// `materialize_into_packed_rows` (compact and padded stride) against scalar
+/// `coefficient(i, j)` and `fgf::ops::pack`.
+fn assert_cauchy_materialize_matches<F: FieldBuffer>(cauchy: &Cauchy<F>, label: &str) {
+    let (rows, cols) = (cauchy.rows(), cauchy.cols());
+    let width = F::BYTES;
+    let row_bytes = cols * width;
+
+    let mut expected = Vec::with_capacity(rows * cols);
+    for i in 0..rows {
+        for j in 0..cols {
+            expected.push(cauchy.coefficient(i, j));
+        }
+    }
+
+    let mut slice = vec![Elem::<F>::ZERO; rows * cols];
+    cauchy.materialize_into(&mut slice);
+    assert_eq!(slice, expected, "{label}: materialize_into");
+
+    let mut mat = Matrix::<F>::zeros(rows, cols).expect("matrix fits");
+    cauchy.materialize_into_matrix(&mut mat);
+    for i in 0..rows {
+        for j in 0..cols {
+            assert_eq!(
+                mat.get(i, j),
+                expected[i * cols + j],
+                "{label}: materialize_into_matrix ({i},{j})"
+            );
+        }
+    }
+
+    let mut expected_row_bytes = vec![0u8; row_bytes];
+    for extra_pad in [0usize, 7usize] {
+        let row_stride = row_bytes + extra_pad;
+        let mut packed = vec![0xA5u8; rows * row_stride];
+        cauchy.materialize_into_packed_rows(&mut packed, row_stride);
+        for i in 0..rows {
+            let row = &packed[i * row_stride..(i + 1) * row_stride];
+            fgf::ops::pack::<F>(&mut expected_row_bytes, &expected[i * cols..(i + 1) * cols]);
+            assert_eq!(
+                &row[..row_bytes],
+                expected_row_bytes.as_slice(),
+                "{label}: packed row {i} (pad={extra_pad})"
+            );
+            assert!(
+                row[row_bytes..].iter().all(|&b| b == 0xA5),
+                "{label}: tail padding modified on row {i} (pad={extra_pad})"
+            );
+        }
+    }
+}
+
+/// Builds a Cauchy matrix with unscaled (`mode == 0`), all-non-unit
+/// (`mode == 1`), or mixed unit/non-unit (`mode == 2`) multipliers.
+fn cauchy_with_scale_mode<F: FieldBuffer>(rows: usize, cols: usize, mode: u8) -> Cauchy<F> {
+    let base = Cauchy::<F>::indexed(rows, cols).expect("rows + cols within field order");
+    if mode == 0 {
+        return base;
+    }
+    let scales = |len: usize, offset: u128| -> Vec<Elem<F>> {
+        (0..len)
+            .map(|i| {
+                if mode == 2 && i % 2 == 0 {
+                    Elem::<F>::ONE
+                } else {
+                    Elem::<F>::from_index((i as u128 + offset) % (F::ORDER - 2) + 2)
+                        .expect("nonzero non-unit multiplier")
+                }
+            })
+            .collect()
+    };
+    base.with_scales(&scales(rows, 2), &scales(cols, 50))
+        .expect("nonzero multipliers")
+}
+
+/// All three `Cauchy` materialization forms match scalar `coefficient(i, j)`
+/// and `fgf::ops::pack` across elementwise and batched fields, rectangular
+/// and empty shapes, unscaled/scaled/mixed multipliers, and padded strides.
+#[test]
+fn cauchy_materialize_forms_match_scalar_and_pack() {
+    fn check<F: FieldBuffer>(name: &str) {
+        let shapes = [
+            (0usize, 0usize),
+            (0, 4),
+            (4, 0),
+            (1, 1),
+            (1, 4),
+            (4, 1),
+            (3, 5),
+            (5, 3),
+        ];
+        for &(rows, cols) in &shapes {
+            for mode in [0u8, 1, 2] {
+                let cauchy = cauchy_with_scale_mode::<F>(rows, cols, mode);
+                assert_cauchy_materialize_matches(
+                    &cauchy,
+                    &format!("{name} {rows}x{cols} m{mode}"),
+                );
+            }
+        }
+    }
+    check::<Gf8B>("gf2_8");
+    check::<Gf16>("gf16");
+    check::<Mersenne31>("m31");
+    check::<Goldilocks>("goldilocks");
+}
+
+#[test]
+#[should_panic(expected = "cauchy materialize_into_packed_rows: row_stride")]
+fn cauchy_materialize_into_packed_rows_rejects_short_stride() {
+    let cauchy = Cauchy::<Mersenne31>::indexed(2, 3).unwrap();
+    let row_stride = 3 * Mersenne31::BYTES - 1;
+    let mut out = vec![0u8; 2 * row_stride];
+    cauchy.materialize_into_packed_rows(&mut out, row_stride);
+}
+
+#[test]
+#[should_panic(expected = "cauchy materialize_into_packed_rows: output")]
+fn cauchy_materialize_into_packed_rows_rejects_short_output() {
+    let cauchy = Cauchy::<Gf8B>::indexed(2, 3).unwrap();
+    let row_stride = 5;
+    let mut out = vec![0u8; 2 * row_stride - 1];
+    cauchy.materialize_into_packed_rows(&mut out, row_stride);
+}
+
+#[test]
+#[should_panic(expected = "cauchy materialize_into_packed_rows: output")]
+fn cauchy_materialize_into_packed_rows_rejects_long_output() {
+    let cauchy = Cauchy::<Mersenne31>::indexed(2, 3).unwrap();
+    let row_stride = 3 * Mersenne31::BYTES + 4;
+    let mut out = vec![0u8; 2 * row_stride + 1];
+    cauchy.materialize_into_packed_rows(&mut out, row_stride);
+}
+
+#[test]
+#[should_panic(expected = "cauchy materialize_into_packed_rows: rows * row_stride overflows usize")]
+fn cauchy_materialize_into_packed_rows_rejects_overflow() {
+    let cauchy = Cauchy::<Mersenne31>::indexed(2, 1).unwrap();
+    let mut out = [];
+    cauchy.materialize_into_packed_rows(&mut out, usize::MAX);
+}
+
+/// Scaled and mixed-unit-scale submatrix fused row combinations and column
+/// coefficients match direct reconstruction across both `k == 1` and `k >= 2`
+/// on elementwise and batched fields (including `Gf16` and `Goldilocks`).
+#[test]
+fn cauchy_submatrix_fused_scaled_and_mixed_k1_and_general() {
+    fn check<F: FieldBuffer>() {
+        for mode in [1u8, 2] {
+            let cauchy = cauchy_with_scale_mode::<F>(5, 6, mode);
+            // `k = 1` exercises both unit (index 0 in mode 2) and non-unit (index 1) extra scales.
+            check_submatrix_row_combinations(&cauchy, &[2], &[4], &[0, 1, 2], (2, 0));
+            check_submatrix_column_coefficients(&cauchy, &[2], &[4], &[0, 1, 4], (2, 0));
+            // `k = 3` exercises the general path with both unit and non-unit extra scales.
+            check_submatrix_row_combinations(&cauchy, &[3, 0, 4], &[5, 1, 2], &[0, 1, 2], (0, 1));
+            check_submatrix_column_coefficients(
+                &cauchy,
+                &[3, 0, 4],
+                &[5, 1, 2],
+                &[0, 1, 3],
+                (1, 1),
+            );
+        }
+    }
+    check::<Gf8B>();
+    check::<Gf16>();
+    check::<Mersenne31>();
+    check::<Goldilocks>();
 }

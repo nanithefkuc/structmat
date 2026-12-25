@@ -289,3 +289,47 @@ fn vandermonde_inverse_into_scratch_does_not_allocate_on_both_strategies() {
     vandermonde_inverse_into_scratch_does_not_allocate::<Gf8B>();
     vandermonde_inverse_into_scratch_does_not_allocate::<Mersenne31>();
 }
+
+/// `Cauchy` materialization forms (`materialize_into`,
+/// `materialize_into_matrix`, and `materialize_into_packed_rows`) allocate
+/// nothing for unscaled, scaled, rectangular, strided, and empty matrices on
+/// both strategies.
+fn materialize_forms_do_not_allocate<F: FieldBuffer>() {
+    let _guard = TEST_LOCK
+        .lock()
+        .expect("zero-allocation test lock poisoned");
+    let unscaled = Cauchy::<F>::indexed(5, 6).expect("within the field order");
+    let scaled_rect = scaled(Cauchy::<F>::indexed(5, 6).expect("within the field order"));
+    let empty_rows = Cauchy::<F>::indexed(0, 6).expect("within the field order");
+    let empty_cols = Cauchy::<F>::indexed(5, 0).expect("within the field order");
+    let compact_stride = 6 * F::BYTES;
+    let padded_stride = compact_stride + 3;
+    let mut slice = vec![Elem::<F>::ZERO; 5 * 6];
+    let mut dense = gfm::dense::Matrix::<F>::zeros(5, 6).expect("rectangular matrix");
+    let mut packed_compact = vec![0u8; 5 * compact_stride];
+    let mut packed_padded = vec![0xA5u8; 5 * padded_stride];
+    let mut empty_rows_dense = gfm::dense::Matrix::<F>::zeros(0, 6).expect("empty matrix");
+    let mut empty_cols_dense = gfm::dense::Matrix::<F>::zeros(5, 0).expect("empty matrix");
+    let mut empty_cols_packed = vec![0xA5u8; 5 * 3];
+    let allocations = count_allocations(|| {
+        for cauchy in [&unscaled, &scaled_rect] {
+            cauchy.materialize_into(&mut slice);
+            cauchy.materialize_into_matrix(&mut dense);
+            cauchy.materialize_into_packed_rows(&mut packed_compact, compact_stride);
+            cauchy.materialize_into_packed_rows(&mut packed_padded, padded_stride);
+        }
+        empty_rows.materialize_into(&mut []);
+        empty_rows.materialize_into_matrix(&mut empty_rows_dense);
+        empty_rows.materialize_into_packed_rows(&mut [], compact_stride);
+        empty_cols.materialize_into(&mut []);
+        empty_cols.materialize_into_matrix(&mut empty_cols_dense);
+        empty_cols.materialize_into_packed_rows(&mut empty_cols_packed, 3);
+    });
+    assert_eq!(allocations, 0);
+}
+
+#[test]
+fn materialize_forms_do_not_allocate_on_both_strategies() {
+    materialize_forms_do_not_allocate::<Gf8B>();
+    materialize_forms_do_not_allocate::<Mersenne31>();
+}
